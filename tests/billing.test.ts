@@ -1584,4 +1584,326 @@ describe('request-bound Ed25519 response signing verification', () => {
     })
     expect(badSigCalls).toBe(1)
   })
+
+  test('unsigned JSON 429 retries in resumeCheckout, unsigned JSON 503 on POST checkout is retryable NETWORK_ERROR, and partial signature headers fail closed', async () => {
+    const kp = makeEd25519KeyPair()
+    const restoreLocation = installFakeLocation('https://app.localhost:19418', '/pricing')
+    const claimableAttempt = {
+      attemptId: 'att_429_retry',
+      environment: 'sandbox',
+      offeringKey: 'example_web_sandbox',
+      packageKey: 'yearly',
+      status: 'claimable',
+      redemptionEligible: true,
+      retryAfterMs: 0,
+    }
+
+    try {
+      let pollCalls = 0
+      const retry429Client = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        apiBaseUrl: API_BASE,
+        signingPublicKey: kp.publicKeyBase64,
+        getToken: () => 'tok_429',
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          pollCalls += 1
+          if (pollCalls === 1) {
+            return new Response(
+              JSON.stringify({ code: 'VALIDATION_ERROR', message: 'rate limited', retryable: false }),
+              {
+                status: 429,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Retry-After': '0',
+                  'X-Request-Id': 'req_gw_429',
+                },
+              },
+            )
+          }
+          return signedJsonResponse(kp, input, init, { data: claimableAttempt })
+        }) as typeof fetch,
+      })
+
+      const res = await retry429Client.resumeCheckout('att_429_retry')
+      expect(pollCalls).toBe(2)
+      expect(res.status).toBe('claimable')
+
+      const post503Client = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        apiBaseUrl: API_BASE,
+        signingPublicKey: kp.publicKeyBase64,
+        getToken: () => 'tok_503_post',
+        fetch: (async () =>
+          new Response(
+            JSON.stringify({ code: 'VALIDATION_ERROR', message: 'gateway error', retryable: false }),
+            {
+              status: 503,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Request-Id': 'req_gw_503_post',
+              },
+            },
+          )) as unknown as typeof fetch,
+      })
+
+      await expect(post503Client.checkout(SAMPLE_PKG)).rejects.toMatchObject({
+        code: 'NETWORK_ERROR',
+        retryable: true,
+        status: 503,
+        requestId: 'req_gw_503_post',
+      })
+
+      const partialCases: Array<Record<string, string>> = [
+        { 'X-AppActor-Signature': Buffer.alloc(64, 1).toString('base64') },
+        { 'X-AppActor-Request-Nonce': 'nonce_only' },
+      ]
+      for (const partialHeaders of partialCases) {
+        const partialClient = createInternalAppActor({
+          publicKey: PK,
+          environment: 'sandbox',
+          session: 'direct',
+          apiBaseUrl: API_BASE,
+          signingPublicKey: kp.publicKeyBase64,
+          getToken: () => 'tok_partial',
+          fetch: (async () =>
+            new Response(
+              JSON.stringify({ code: 'NETWORK_ERROR', message: 'partial' }),
+              {
+                status: 503,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Request-Id': 'req_partial_503',
+                  ...partialHeaders,
+                },
+              },
+            )) as unknown as typeof fetch,
+        })
+
+        await expect(partialClient.checkout(SAMPLE_PKG)).rejects.toMatchObject({
+          code: 'SIGNATURE_INVALID',
+          retryable: false,
+        })
+      }
+    } finally {
+      restoreLocation()
+    }
+  })
+
+  test('logout during token identity hashing does not resurrect session, and same-tick retry after aborting stalled getToken starts fresh', async () => {
+    const kp = makeEd25519KeyPair()
+    const jwtA = makeJwt({ iss: 'https://issuer.test', sub: 'user_A' })
+    const jwtB = makeJwt({ iss: 'https://issuer.test', sub: 'user_B' })
+
+    // Pause first SHA-256 digest during computeTokenIdentity while a logout runs
+    let currentToken: string | null = jwtA
+    let releaseDigest!: () => void
+    let pausedOnce = false
+    let fetchCalls = 0
+    const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle)
+    const digestSpy = spyOn(globalThis.crypto.subtle, 'digest').mockImplementation(
+      (async (algorithm: AlgorithmIdentifier, data: BufferSource) => {
+        if (!pausedOnce) {
+          pausedOnce = true
+          await new Promise<void>((resolve) => {
+            releaseDigest = resolve
+          })
+        }
+        return origDigest(algorithm, data)
+      }) as typeof globalThis.crypto.subtle.digest,
+    )
+
+    try {
+      const logoutRaceClient = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        apiBaseUrl: API_BASE,
+        signingPublicKey: kp.publicKeyBase64,
+        initialCustomerInfo: makeCustomerInfo(),
+        getToken: async () => currentToken,
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          fetchCalls += 1
+          return signedJsonResponse(kp, input, init, { data: makeCustomerInfo() })
+        }) as typeof fetch,
+      })
+
+      const listenerEvents: Array<CustomerInfo | null> = []
+      logoutRaceClient.onCustomerInfoChanged((info) => listenerEvents.push(info))
+
+      const req1 = logoutRaceClient.getCustomerInfo()
+      for (let i = 0; i < 10 && !pausedOnce; i += 1) {
+        await Promise.resolve()
+      }
+      expect(pausedOnce).toBe(true)
+
+      // Logout runs while req1 is paused in computeTokenIdentity
+      currentToken = null
+      await expect(logoutRaceClient.getCustomerInfo()).rejects.toMatchObject({
+        code: 'AUTH_REQUIRED',
+      })
+      expect(listenerEvents).toEqual([null])
+
+      releaseDigest()
+      await expect(req1).rejects.toMatchObject({ code: 'ABORTED' })
+      expect(fetchCalls).toBe(0)
+      expect(logoutRaceClient.getCustomerInfoSnapshot()).toBeNull()
+
+      // Subsequent login as user B must not see stale identity A
+      currentToken = jwtB
+      await logoutRaceClient.getCustomerInfo()
+      expect(fetchCalls).toBe(1)
+      expect(listenerEvents).toHaveLength(2)
+      expect(listenerEvents[1]?.accessStatus).toBe('active')
+      logoutRaceClient.destroy()
+    } finally {
+      digestSpy.mockRestore()
+    }
+
+    // Same-tick retry immediately after aborting a stalled sole-waiter getToken()
+    let tokenCalls = 0
+    let resolveSecond!: (value: string | null) => void
+    const abortRetryClient = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'direct',
+      apiBaseUrl: API_BASE,
+      signingPublicKey: kp.publicKeyBase64,
+      getToken: () => {
+        tokenCalls += 1
+        if (tokenCalls === 1) {
+          return new Promise<string | null>(() => {})
+        }
+        return new Promise<string | null>((resolve) => {
+          resolveSecond = resolve
+        })
+      },
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) =>
+        signedJsonResponse(kp, input, init, { data: makeCustomerInfo() })) as typeof fetch,
+    })
+
+    const ctrl = new AbortController()
+    const first = abortRetryClient.getCustomerInfo({ signal: ctrl.signal })
+    await Promise.resolve()
+    expect(tokenCalls).toBe(1)
+
+    ctrl.abort()
+    const second = abortRetryClient.getCustomerInfo()
+    await Promise.resolve()
+    expect(tokenCalls).toBe(2)
+
+    resolveSecond(jwtA)
+    await expect(first).rejects.toMatchObject({ code: 'ABORTED' })
+    expect((await second).accessStatus).toBe('active')
+    abortRetryClient.destroy()
+  })
+
+  test('resumeCheckout() probe 1 in-place account switch updates pollEpoch and retries transient 503', async () => {
+    const kp = makeEd25519KeyPair()
+    const jwtA = makeJwt({ iss: 'https://issuer.test', sub: 'user_A' })
+    const jwtB = makeJwt({ iss: 'https://issuer.test', sub: 'user_B' })
+    let currentToken = jwtA
+    let statusCalls = 0
+    const claimableAttempt = {
+      attemptId: 'att_switch_retry',
+      environment: 'sandbox',
+      offeringKey: 'example_web_sandbox',
+      packageKey: 'yearly',
+      status: 'claimable',
+      redemptionEligible: true,
+      retryAfterMs: 0,
+    }
+
+    const client = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'direct',
+      apiBaseUrl: API_BASE,
+      signingPublicKey: kp.publicKeyBase64,
+      getToken: () => currentToken,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const pathname = new URL(String(input)).pathname
+        if (pathname.endsWith('/entitlements')) {
+          return signedJsonResponse(kp, input, init, { data: makeCustomerInfo() })
+        }
+        statusCalls += 1
+        if (statusCalls === 1) {
+          return new Response(JSON.stringify({ message: 'unavailable' }), {
+            status: 503,
+            headers: {
+              'Content-Type': 'application/json',
+              'Retry-After': '0',
+              'X-Request-Id': 'req_switch_503',
+            },
+          })
+        }
+        return signedJsonResponse(kp, input, init, { data: claimableAttempt })
+      }) as typeof fetch,
+    })
+
+    // Establish session for user A
+    await client.getCustomerInfo()
+    expect(client.hasEntitlement('premium')).toBe(true)
+
+    // Switch to user B before probe 1 of resumeCheckout()
+    currentToken = jwtB
+    const result = await client.resumeCheckout('att_switch_retry')
+    expect(statusCalls).toBe(2)
+    expect(result.status).toBe('claimable')
+    client.destroy()
+  })
+
+  test('two concurrent direct calls sharing a newly switched user token both succeed', async () => {
+    const kp = makeEd25519KeyPair()
+    const jwtA = makeJwt({ iss: 'https://issuer.test', sub: 'user_A' })
+    const jwtB = makeJwt({ iss: 'https://issuer.test', sub: 'user_B' })
+    let currentToken = jwtA
+    let getTokenCalls = 0
+    let seenBRequests = 0
+
+    const client = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'direct',
+      apiBaseUrl: API_BASE,
+      signingPublicKey: kp.publicKeyBase64,
+      getToken: async () => {
+        getTokenCalls += 1
+        await Promise.resolve()
+        return currentToken
+      },
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get('Authorization')
+        if (auth === `Bearer ${jwtB}`) {
+          seenBRequests += 1
+        }
+        const pathname = new URL(String(input)).pathname
+        if (pathname.endsWith('/portal/sessions')) {
+          return signedJsonResponse(kp, input, init, {
+            data: { url: 'https://billing.stripe.com/p/session/user_b' },
+          })
+        }
+        return signedJsonResponse(kp, input, init, { data: makeCustomerInfo() })
+      }) as typeof fetch,
+    })
+
+    // Establish session for user A
+    await client.getCustomerInfo()
+    expect(getTokenCalls).toBe(1)
+
+    // Switch to user B and fire two concurrent calls that share the same token slot
+    currentToken = jwtB
+    const [info, portal] = await Promise.all([
+      client.getCustomerInfo(),
+      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+    ])
+    expect(getTokenCalls).toBe(2)
+    expect(seenBRequests).toBe(2)
+    expect(info.accessStatus).toBe('active')
+    expect(portal).toEqual({ url: 'https://billing.stripe.com/p/session/user_b' })
+    client.destroy()
+  })
 })

@@ -372,10 +372,19 @@ async function verifyV2Blob(params: {
   payload: Uint8Array
   requestId: string
   nowSeconds: number
+  certExpiryFloorSeconds?: number
   signingRootPublicKey?: string
   mismatchMessage?: string
 }): Promise<void> {
-  const { blob, payload, requestId, nowSeconds, signingRootPublicKey, mismatchMessage } = params
+  const {
+    blob,
+    payload,
+    requestId,
+    nowSeconds,
+    certExpiryFloorSeconds,
+    signingRootPublicKey,
+    mismatchMessage,
+  } = params
   const rootBase64 = signingRootPublicKey ?? ROOT_PUBLIC_KEY_BASE64
   const rootRaw = decodeBase64(rootBase64, ED25519_PUBLIC_KEY_BYTES)
   if (!rootRaw) {
@@ -396,7 +405,12 @@ async function verifyV2Blob(params: {
   if (nowBigInt < issuedAt) {
     throw signatureError(requestId, 'intermediate_cert_invalid', 'Response signature verification failed.')
   }
-  if (nowBigInt >= expiresAt) {
+  const expiryCheckSec =
+    certExpiryFloorSeconds !== undefined && Number.isFinite(certExpiryFloorSeconds)
+      ? Math.max(nowSeconds, certExpiryFloorSeconds)
+      : nowSeconds
+  const expiryNowBigInt = BigInt(Math.floor(Math.max(0, expiryCheckSec)))
+  if (expiryNowBigInt >= expiresAt) {
     throw signatureError(requestId, 'intermediate_key_expired', 'Response signature verification failed.')
   }
 
@@ -422,18 +436,28 @@ async function verifySignaturePayload(params: {
   headers: Headers
   requestId: string
   nowSeconds: number
+  certExpiryFloorSeconds?: number
   signingKeys?: Readonly<Record<string, string>>
   signingPublicKey?: string
   signingRootPublicKey?: string
   mismatchMessage?: string
 }): Promise<void> {
-  const { signatureBytes, payload, headers, requestId, nowSeconds, mismatchMessage } = params
+  const {
+    signatureBytes,
+    payload,
+    headers,
+    requestId,
+    nowSeconds,
+    certExpiryFloorSeconds,
+    mismatchMessage,
+  } = params
   if (signatureBytes.length === V2_BLOB_BYTES) {
     await verifyV2Blob({
       blob: signatureBytes,
       payload,
       requestId,
       nowSeconds,
+      certExpiryFloorSeconds,
       signingRootPublicKey: params.signingRootPublicKey,
       mismatchMessage,
     })
@@ -471,6 +495,7 @@ export interface VerifyCatalogInput {
   signingPublicKey?: string
   signingRootPublicKey?: string
   nowSeconds?: number
+  certExpiryFloorSeconds?: number
 }
 
 export async function verifyCatalogResponse(input: VerifyCatalogInput): Promise<void> {
@@ -556,6 +581,7 @@ export interface VerifyNonceInput {
   signingPublicKey?: string
   signingRootPublicKey?: string
   nowSeconds?: number
+  certExpiryFloorSeconds?: number
 }
 
 export async function verifyNonceResponse(input: VerifyNonceInput): Promise<void> {
@@ -608,6 +634,7 @@ export async function verifyNonceResponse(input: VerifyNonceInput): Promise<void
     headers,
     requestId,
     nowSeconds: now,
+    certExpiryFloorSeconds: input.certExpiryFloorSeconds,
     signingKeys: input.signingKeys,
     signingPublicKey: input.signingPublicKey,
     signingRootPublicKey: input.signingRootPublicKey,

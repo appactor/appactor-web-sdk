@@ -45,8 +45,8 @@ const appactor = createAppActor({
   publicKey: 'pk_sandbox_...', // or pk_live_...
   environment: 'sandbox',      // 'production' | 'sandbox'
   session: 'direct',
-  getToken: async () => {
-    return (await clerk.session?.getToken()) ?? null
+  getToken: async ({ forceRefresh }) => {
+    return (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null
   },
 })
 
@@ -74,7 +74,11 @@ async function startCheckout() {
       cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
       utm: readUtmParams(),
     })
-    sessionStorage.setItem('last_attempt_id', attemptId)
+    try {
+      sessionStorage.setItem('last_attempt_id', attemptId)
+    } catch {
+      // ignore blocked storage
+    }
     window.location.assign(url)
   } catch (err) {
     if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
@@ -87,12 +91,21 @@ async function startCheckout() {
 async function handleCheckoutReturn() {
   const params = new URLSearchParams(window.location.search)
   if (params.get('checkout') !== 'return') return
-  const attemptId = sessionStorage.getItem('last_attempt_id')
+  let attemptId: string | null = null
+  try {
+    attemptId = sessionStorage.getItem('last_attempt_id')
+  } catch {
+    // ignore blocked storage
+  }
   if (!attemptId) return
 
   const attempt = await appactor.resumeCheckout(attemptId)
   if (attempt.status === 'claimed') {
-    sessionStorage.removeItem('last_attempt_id')
+    try {
+      sessionStorage.removeItem('last_attempt_id')
+    } catch {
+      // ignore blocked storage
+    }
     const info = await appactor.getCustomerInfo()
     if (appactor.hasEntitlement('premium', info)) {
       const { url: portalUrl } = await appactor.openCustomerPortal({

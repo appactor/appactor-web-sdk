@@ -10,6 +10,7 @@ import {
 } from './signature.js'
 
 const MAX_SLEEP_DRIFT_MS = 30_000
+const CLOCK_RECALIBRATION_DRIFT_SECONDS = 15
 
 function monotonicMs(): number {
   if (typeof globalThis.performance?.now === 'function') {
@@ -136,25 +137,42 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     : null
   let customerInfoFetchedAtMs: number | null = null
   let customerInfoCommittedMonoMs: number | null = null
+  let customerInfoCommittedWallMs: number | null = null
+  const getCustomerInfoElapsedMs = (monoNow: number, wallNow: number): number | null => {
+    if (customerInfoCommittedMonoMs === null || !Number.isFinite(monoNow)) {
+      return null
+    }
+    const monoDelta = Math.max(0, monoNow - customerInfoCommittedMonoMs)
+    if (customerInfoCommittedWallMs !== null && Number.isFinite(wallNow)) {
+      const wallDelta = Math.max(0, wallNow - customerInfoCommittedWallMs)
+      if (wallDelta - monoDelta > MAX_SLEEP_DRIFT_MS) {
+        return Math.max(monoDelta, wallDelta)
+      }
+    }
+    return monoDelta
+  }
   const setCustomerInfoAnchor = (info: CustomerInfo | null) => {
     if (!info) {
       customerInfoFetchedAtMs = null
       customerInfoCommittedMonoMs = null
+      customerInfoCommittedWallMs = null
       return
     }
     const fetchedAtMs = parseFiniteIsoMs(info.fetchedAt)
     const monoNow = monotonicMs()
-    if (
-      customerInfoFetchedAtMs !== null &&
-      customerInfoCommittedMonoMs !== null &&
-      fetchedAtMs !== null &&
-      fetchedAtMs <= customerInfoFetchedAtMs
-    ) {
-      return
+    const wallNow = Date.now()
+    if (customerInfoFetchedAtMs !== null && fetchedAtMs !== null) {
+      const currentElapsedMs = getCustomerInfoElapsedMs(monoNow, wallNow)
+      const currentEffectiveMs =
+        currentElapsedMs !== null ? customerInfoFetchedAtMs + currentElapsedMs : customerInfoFetchedAtMs
+      if (fetchedAtMs <= currentEffectiveMs) {
+        return
+      }
     }
     customerInfoFetchedAtMs = fetchedAtMs
-    customerInfoCommittedMonoMs =
-      fetchedAtMs !== null && Number.isFinite(monoNow) ? monoNow : null
+    const hasValidAnchor = fetchedAtMs !== null && Number.isFinite(monoNow)
+    customerInfoCommittedMonoMs = hasValidAnchor ? monoNow : null
+    customerInfoCommittedWallMs = hasValidAnchor && Number.isFinite(wallNow) ? wallNow : null
   }
   setCustomerInfoAnchor(customerInfo)
   const activeControllers = new Set<AbortController>()
@@ -231,6 +249,15 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       ) {
         return false
       }
+      if (core.isClockCalibrated()) {
+        const currentCalibratedSec = core.getCalibratedNowSeconds()
+        if (
+          core.isClockCalibrated() &&
+          serverTimestampSec < currentCalibratedSec - CLOCK_RECALIBRATION_DRIFT_SECONDS
+        ) {
+          return false
+        }
+      }
       calibratedServerSec = serverTimestampSec
       calibratedMonoMs = nowMonoMs
       calibratedWallMs = nowWallMs
@@ -255,10 +282,10 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return false
       }
       let effectiveNowMs: number | undefined
-      if (customerInfoFetchedAtMs !== null && customerInfoCommittedMonoMs !== null) {
-        const monoNow = monotonicMs()
-        if (Number.isFinite(monoNow)) {
-          effectiveNowMs = customerInfoFetchedAtMs + Math.max(0, monoNow - customerInfoCommittedMonoMs)
+      if (customerInfoFetchedAtMs !== null) {
+        const elapsedMs = getCustomerInfoElapsedMs(monotonicMs(), Date.now())
+        if (elapsedMs !== null) {
+          effectiveNowMs = customerInfoFetchedAtMs + elapsedMs
         }
       }
       return hasEntitlementValue(key, customerInfo, effectiveNowMs)

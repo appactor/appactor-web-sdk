@@ -32,7 +32,7 @@ const VALID_UTM_KEYS = new Set<string>(['source', 'medium', 'campaign', 'content
 const EMAIL_RE =
   /^(?!\.)(?!.*\.\.)([A-Z0-9_'+\-.]*)[A-Z0-9_+-]@([A-Z0-9][A-Z0-9-]*\.)+(?:[A-Z]{2,}|xn--[A-Z0-9-]{1,58}[A-Z0-9])$/i
 const INVALID_ATTEMPT_ID_RE = /[/\\?%#\s\x00-\x1f\x7f]/
-const EXPLICIT_HTTP_SCHEME_RE = /^https?:\/\//i
+const EXPLICIT_HTTP_SCHEME_RE = /^https?:\/\/[^/?#\s\\]/i
 const AUTHORITY_USERINFO_RE = /^https?:\/\/[^/?#]*@/i
 
 type AnyCheckoutOptions = Partial<BackendCheckoutOptions & DirectCheckoutOptions & GuestCheckoutOptions>
@@ -198,6 +198,7 @@ function validateRedirectUrl(
     trimmed.length === 0 ||
     trimmed.length > MAX_REDIRECT_URL_LENGTH ||
     UNSAFE_URL_CHARS_RE.test(trimmed) ||
+    /\s/.test(trimmed) ||
     !EXPLICIT_HTTP_SCHEME_RE.test(trimmed)
   ) {
     throw validationError(`${field} must be a valid URL.`)
@@ -797,6 +798,11 @@ export async function resumeCheckoutAttempt(
           method: 'GET',
           signal: opts?.signal,
           ...(i > 0 ? { expectedEpoch: pollEpoch } : {}),
+          onAttemptStart(attemptEpoch) {
+            if (i === 0) {
+              pollEpoch = attemptEpoch
+            }
+          },
         })
         pollEpoch = res.epoch
         assertStillActive(core, pollEpoch, opts?.signal, res.requestId)

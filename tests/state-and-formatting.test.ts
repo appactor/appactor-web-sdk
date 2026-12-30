@@ -423,6 +423,89 @@ describe('destroy(), listener safety & monotonic hasEntitlement()', () => {
     }
   })
 
+  test('hasEntitlement() expires willRenew:false across OS sleep drift and prevents delayed older fetchedAt from resurrecting expiry', () => {
+    let monoMs = 1_000
+    let wallMs = Date.parse('2026-12-30T18:00:00.000Z')
+    const perfSpy = spyOn(globalThis.performance, 'now').mockImplementation(() => monoMs)
+    const dateSpy = spyOn(Date, 'now').mockImplementation(() => wallMs)
+    try {
+      const expiringEnt = {
+        key: 'cancelled_pro',
+        isActive: true,
+        status: 'active',
+        store: 'stripe',
+        productId: 'prod_1',
+        expiresAt: '2026-12-30T18:00:10.000Z',
+        willRenew: false,
+      }
+      const core = createClientCore(
+        validateConfig({
+          publicKey: 'pk_sandbox_sleep',
+          environment: 'sandbox',
+          session: 'backend',
+          initialCustomerInfo: makeCustomerInfo({
+            fetchedAt: '2026-12-30T18:00:00.000Z',
+            entitlements: [expiringEnt],
+          }),
+        }),
+      )
+
+      expect(core.hasEntitlement('cancelled_pro')).toBe(true)
+
+      // Advance monotonic elapsed time past expiry
+      monoMs = 13_000
+      wallMs += 12_000
+      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
+
+      // Delayed response with fetchedAt newer than initial fetchedAt (18:00:05)
+      // but older than effective time (18:00:12) must not resurrect the entitlement
+      core.commitCustomerInfo(
+        makeCustomerInfo({
+          fetchedAt: '2026-12-30T18:00:05.000Z',
+          entitlements: [expiringEnt],
+        }),
+        core.getEpoch(),
+        core.nextCustomerInfoSeq(),
+      )
+      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
+
+      // OS sleep drift: monotonic freezes while wall clock advances 60s
+      const sleepCore = createClientCore(
+        validateConfig({
+          publicKey: 'pk_sandbox_sleep_drift',
+          environment: 'sandbox',
+          session: 'backend',
+          initialCustomerInfo: makeCustomerInfo({
+            fetchedAt: '2026-12-30T18:00:00.000Z',
+            entitlements: [expiringEnt],
+          }),
+        }),
+      )
+      expect(sleepCore.hasEntitlement('cancelled_pro')).toBe(true)
+      wallMs += 60_000
+      expect(sleepCore.hasEntitlement('cancelled_pro')).toBe(false)
+
+      // Backwards wall-clock jump does not revive an entitlement expired monotonically
+      const tamperCore = createClientCore(
+        validateConfig({
+          publicKey: 'pk_sandbox_backwards_wall',
+          environment: 'sandbox',
+          session: 'backend',
+          initialCustomerInfo: makeCustomerInfo({
+            fetchedAt: '2026-12-30T18:00:00.000Z',
+            entitlements: [expiringEnt],
+          }),
+        }),
+      )
+      monoMs += 11_000
+      wallMs -= 3_600_000
+      expect(tamperCore.hasEntitlement('cancelled_pro')).toBe(false)
+    } finally {
+      perfSpy.mockRestore()
+      dateSpy.mockRestore()
+    }
+  })
+
   test('rejects ASCII control characters in basePath with VALIDATION_ERROR', () => {
     expect(() =>
       validateConfig({

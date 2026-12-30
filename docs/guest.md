@@ -130,7 +130,12 @@ function renderAttempt(attempt: CheckoutAttempt) {
   }
 }
 
-const attemptId = sessionStorage.getItem('last_attempt_id')
+let attemptId: string | null = null
+try {
+  attemptId = sessionStorage.getItem('last_attempt_id')
+} catch {
+  // ignore blocked storage
+}
 if (attemptId) {
   const attempt = await appactor.resumeCheckout(attemptId, {
     onUpdate(next) {

@@ -1,10 +1,10 @@
 {
   "name": "@appactor/web",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "publishConfig": {
     "access": "public"
   },
-  "description": "AppActor Web SDK — zero-dependency, SSR-safe ESM client for web offerings, Stripe Checkout, guest purchase redemption, and customer entitlements.",
+  "description": "AppActor Web SDK — zero-dependency, SSR-safe dual ESM + CJS client for web offerings, Stripe Checkout, guest purchase redemption, and customer entitlements.",
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.cjs",

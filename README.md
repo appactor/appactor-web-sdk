@@ -1,6 +1,6 @@
 # `@appactor/web`
 
-Zero-dependency, SSR-safe ESM SDK for AppActor web offerings, Stripe Checkout, guest purchase redemption, email activation recovery, UTM attribution, and customer entitlements.
+Zero-dependency, SSR-safe dual ESM + CJS SDK for AppActor web offerings, Stripe Checkout, guest purchase redemption, email activation recovery, UTM attribution, and customer entitlements.
 
 ## Installation
 
@@ -12,7 +12,7 @@ npm install @appactor/web
 
 | Mode | Auth Model | Endpoints | Client Type |
 | --- | --- | --- | --- |
-| `backend` | Merchant BFF (`sk_` server-side only) | `/api/billing/*` → `/v1/web/*` | `BackendAppActorClient` — all methods (catalog, checkout, redemption links, entitlements, portal). |
+| `backend` | Merchant BFF (`sk_` server-side only) | `/api/billing/*` → `/v1/web/*` | `BackendAppActorClient` — catalog, checkout, redemption links, entitlements, portal (`requestRedemptionEmail` is `guest`-only). |
 | `direct` | BYO-JWT (`pk_` + provider JWT via `getToken()`) | `/v1/billing/me/*` | `DirectAppActorClient` — catalog, checkout, entitlements, portal (no `createRedemptionLink` or `requestRedemptionEmail`). |
 | `guest` | No-login `pk_` + per-tab guest session | `/v1/billing/guest/*` | `GuestAppActorClient` — catalog, checkout, redemption links, email recovery (`requestRedemptionEmail`), and `attempt.portalUrl` (no entitlements or `openCustomerPortal`). |
 
@@ -70,7 +70,8 @@ appactor.destroy()
 import { createAppActor, formatPackagePrice, isAppActorError, readUtmParams } from '@appactor/web'
 
 // Replace with your auth provider's token getter (Firebase, Supabase, Clerk, or Custom OIDC).
-async function getToken(): Promise<string | null> {
+async function getToken({ forceRefresh }: { forceRefresh: boolean }): Promise<string | null> {
+  void forceRefresh
   return null
 }
 
@@ -78,7 +79,7 @@ const appactor = createAppActor({
   publicKey: 'pk_sandbox_...',
   environment: 'sandbox',
   session: 'direct',
-  getToken,
+  getToken: async ({ forceRefresh }) => getToken({ forceRefresh }),
 })
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
@@ -97,7 +98,11 @@ try {
       locale: 'en',
       utm: readUtmParams(),
     })
-    sessionStorage.setItem('last_attempt_id', attemptId)
+    try {
+      sessionStorage.setItem('last_attempt_id', attemptId)
+    } catch {
+      // ignore blocked storage
+    }
     window.location.assign(url)
   }
 
@@ -144,14 +149,24 @@ async function startGuestCheckout() {
     locale: 'en',
     utm: readUtmParams(),
   })
-  sessionStorage.setItem('last_attempt_id', attemptId)
+  try {
+    sessionStorage.setItem('last_attempt_id', attemptId)
+  } catch {
+    // ignore blocked storage
+  }
   window.location.assign(url)
 }
 
 // 2. Return page (/redeem): poll status and bind redemption to a user click
 async function handleCheckoutReturn(redeemButton: HTMLButtonElement) {
   const params = new URLSearchParams(window.location.search)
-  const attemptId = params.get('attemptId') ?? sessionStorage.getItem('last_attempt_id')
+  let storedAttemptId: string | null = null
+  try {
+    storedAttemptId = sessionStorage.getItem('last_attempt_id')
+  } catch {
+    // ignore blocked storage
+  }
+  const attemptId = params.get('attemptId') ?? storedAttemptId
   if (!attemptId) return
 
   const attempt = await appactor.resumeCheckout(attemptId)
@@ -229,7 +244,7 @@ bun run verify
 
 ## Versioning
 
-Releases follow strict `0.0.z` versioning: future releases only increment the patch digit (`0.0.2`, `0.0.3`, ...). Minor and major version numbers remain `0`.
+Releases follow strict `0.0.z` versioning: future releases only increment the patch digit (`0.0.6`, `0.0.7`, ...). Minor and major version numbers remain `0`.
 
 ## License
 

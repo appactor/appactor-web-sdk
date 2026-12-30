@@ -633,4 +633,115 @@ describe('per-instance clock-skew calibration', () => {
       }
     }
   })
+
+  test('rejects expired v2 cert replayed with past timestamp and refuses backwards rollback or skew-retry once calibrated', async () => {
+    const root = makeEd25519KeyPair()
+    const intermediate = makeEd25519KeyPair()
+    const realDateNow = Date.now
+    const perfNow = globalThis.performance?.now
+    const deviceNowSec = 1_798_652_000
+    const pastTs = deviceNowSec - 7_200
+    let wallMs = deviceNowSec * 1000
+    let monoMs = 1_000
+
+    Date.now = () => wallMs
+    if (globalThis.performance) {
+      globalThis.performance.now = () => monoMs
+    }
+    try {
+      // Expired v2 cert whose timestamp falls inside [issuedAt, expiresAt) must fail closed
+      const pkHash = await sha256HexNode(PK)
+      const catalogTarget = `/v1/public/catalog/${pkHash}/web/sandbox/offerings`
+      const expiredReplayClient = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        getToken: () => 'jwt_expired_v2',
+        signingRootPublicKey: root.publicKeyBase64,
+        signingPublicKey: intermediate.publicKeyBase64,
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input).includes('/v1/public/catalog/')) {
+            return signedCatalogResponse({
+              kp: intermediate,
+              pkHash,
+              canonicalTarget: catalogTarget,
+              timestamp: pastTs - 60,
+              expires: pastTs + 3_600,
+            })
+          }
+          return signedBillingResponse({
+            input,
+            init,
+            bodyObj: { data: SAMPLE_CUSTOMER_DATA },
+            timestamp: pastTs,
+            sign: (payload) => ({
+              signature: makeV2Blob({
+                rootPrivateKey: root.privateKey,
+                intermediate,
+                payload,
+                issuedAt: pastTs - 3_600,
+                expiresAt: pastTs + 3_600,
+              }),
+            }),
+          })
+        }) as typeof fetch,
+      })
+
+      await expect(expiredReplayClient.getCustomerInfo()).rejects.toMatchObject({
+        code: 'SIGNATURE_INVALID',
+      })
+      // Clock must not have been calibrated backwards to pastTs
+      await expect(expiredReplayClient.getOfferings()).rejects.toMatchObject({
+        code: 'SIGNATURE_INVALID',
+        details: { reason: 'timestamp_out_of_range' },
+      })
+      expiredReplayClient.destroy()
+
+      // Calibrated core refuses backwards rollback beyond recalibration tolerance
+      const core = createClientCore(
+        validateConfig({ publicKey: PK, environment: 'sandbox', session: 'backend' }),
+      )
+      expect(core.calibrateClock(deviceNowSec)).toBe(true)
+      wallMs += 10_000
+      monoMs += 10_000
+      expect(core.calibrateClock(deviceNowSec - 20)).toBe(false)
+      expect(core.getCalibratedNowSeconds()).toBeCloseTo(deviceNowSec + 10, 3)
+
+      // Calibrated billing client refuses skew-retry at an earlier server timestamp
+      let billingCall = 0
+      const calibratedClient = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        getToken: () => 'jwt_calibrated',
+        signingPublicKey: intermediate.publicKeyBase64,
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          billingCall += 1
+          const ts = billingCall === 1 ? deviceNowSec : pastTs
+          return signedBillingResponse({
+            input,
+            init,
+            bodyObj: { data: SAMPLE_CUSTOMER_DATA },
+            timestamp: ts,
+            sign: (payload) => ({
+              signature: cryptoSign(null, payload, intermediate.privateKey).toString('base64'),
+              keyId: intermediate.keyId,
+            }),
+          })
+        }) as typeof fetch,
+      })
+
+      expect((await calibratedClient.getCustomerInfo()).accessStatus).toBe('active')
+      await expect(calibratedClient.getCustomerInfo()).rejects.toMatchObject({
+        code: 'SIGNATURE_INVALID',
+        details: { reason: 'timestamp_out_of_range' },
+      })
+      calibratedClient.destroy()
+    } finally {
+      Date.now = realDateNow
+      if (globalThis.performance && perfNow) {
+        globalThis.performance.now = perfNow
+      }
+    }
+  })
 })

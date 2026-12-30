@@ -22,7 +22,6 @@ const NON_NEG_INT_RE = /^\d+$/
 const SKEW_RETRY_REASONS = new Set<string>([
   'timestamp_out_of_range',
   'intermediate_cert_invalid',
-  'intermediate_key_expired',
 ])
 
 function parsePlausibleSigTimestamp(headers: Headers): number | null {
@@ -277,7 +276,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
   const acquireDirectToken = async (opts: {
     forceRefresh: boolean
     signal?: AbortSignal
-  }): Promise<string | null> => {
+  }): Promise<{ token: string | null; epoch: number }> => {
     assertRequestActive(opts.signal)
     if (typeof core.config.getToken !== 'function') {
       throw authRequiredError("getToken callback is required when session is 'direct'.")
@@ -287,6 +286,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
     const combined = combineAbortSignals([controller.signal, opts.signal])
     let slot: TokenSlot | null = null
     let aborted = false
+    let onAbortRelease: (() => void) | undefined
     try {
       const currentEpoch = core.getEpoch()
       const existing = opts.forceRefresh ? inFlightForcedTokenSlot : inFlightTokenSlot
@@ -295,7 +295,19 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
           ? existing
           : startTokenAcquire(currentEpoch, opts.forceRefresh)
       slot.waiters += 1
-      return await raceAbort(slot.promise, combined.signal)
+      const activeSlot = slot
+      onAbortRelease = () => {
+        if (!activeSlot.settled && activeSlot.waiters === 1) {
+          clearTokenSlotIfMatch(opts.forceRefresh, activeSlot.promise)
+        }
+      }
+      if (combined.signal.aborted) {
+        onAbortRelease()
+      } else {
+        combined.signal.addEventListener('abort', onAbortRelease, { once: true })
+      }
+      const token = await raceAbort(activeSlot.promise, combined.signal)
+      return { token, epoch: activeSlot.epoch }
     } catch (err) {
       aborted = combined.signal.aborted || isAbortError(err)
       if (isAppActorError(err)) {
@@ -306,6 +318,9 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
       }
       throw err
     } finally {
+      if (onAbortRelease !== undefined) {
+        combined.signal.removeEventListener('abort', onAbortRelease)
+      }
       if (slot !== null) {
         slot.waiters -= 1
         if (aborted && !slot.settled && slot.waiters === 0) {
@@ -432,8 +447,11 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
       raw.headers.has('X-AppActor-Signature') ||
       raw.headers.has('X-AppActor-Request-Nonce')
     if (
-      options.method === 'GET' &&
-      (raw.status === 502 || raw.status === 503 || raw.status === 504) &&
+      (raw.status === 408 ||
+        raw.status === 429 ||
+        raw.status === 502 ||
+        raw.status === 503 ||
+        raw.status === 504) &&
       !hasSignatureHeaders
     ) {
       const headerOnlyRequestId = extractRequestId(raw.headers)
@@ -481,6 +499,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
           ? err.details?.reason
           : undefined
         const canRetryAtServerTime =
+          !core.isClockCalibrated() &&
           sigTimestamp !== null &&
           typeof reason === 'string' &&
           SKEW_RETRY_REASONS.has(reason) &&
@@ -491,7 +510,11 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
           throw redactSecretFromError(err, credential ?? '')
         }
         try {
-          await verifyNonceResponse({ ...verifyBase, nowSeconds: sigTimestamp })
+          await verifyNonceResponse({
+            ...verifyBase,
+            nowSeconds: sigTimestamp,
+            certExpiryFloorSeconds: deviceNowSec,
+          })
         } catch {
           assertRequestActive(options.signal, runEpoch, raw.requestId)
           throw redactSecretFromError(err, credential ?? '')
@@ -561,9 +584,9 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         return result
       }
 
-      let token: string | null
+      let acquired: { token: string | null; epoch: number }
       try {
-        token = await acquireDirectToken({ forceRefresh: false, signal: options.signal })
+        acquired = await acquireDirectToken({ forceRefresh: false, signal: options.signal })
       } catch (err) {
         assertRequestActive(options.signal, options.expectedEpoch)
         if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
@@ -572,7 +595,11 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         throw err
       }
       assertRequestActive(options.signal, options.expectedEpoch)
+      if (core.getEpoch() !== acquired.epoch) {
+        throw createAbortedError()
+      }
 
+      const token = acquired.token
       if (token === null) {
         clearDirectSessionState()
         throw authRequiredError('Authentication token is missing.')
@@ -580,6 +607,9 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
 
       const identity = await computeTokenIdentity(token)
       assertRequestActive(options.signal, options.expectedEpoch)
+      if (core.getEpoch() !== acquired.epoch && lastTokenIdentity !== identity) {
+        throw createAbortedError()
+      }
 
       if (lastTokenIdentity !== null && lastTokenIdentity !== identity) {
         const newEpoch = core.advanceEpoch()
@@ -601,7 +631,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
 
       let refreshedToken: string | null
       try {
-        refreshedToken = await acquireDirectToken({ forceRefresh: true, signal: options.signal })
+        refreshedToken = (await acquireDirectToken({ forceRefresh: true, signal: options.signal })).token
       } catch (err) {
         assertRequestActive(options.signal, runEpoch, first.error.requestId)
         if (

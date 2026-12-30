@@ -531,6 +531,9 @@ describe('URL, loopback, basePath, and email hardening', () => {
       'https://[::ffff:127.0.0.1]/ok',
       'https://[::ffff:7f00:1]/ok',
       'https:evil.com',
+      'https:///example.com/ok',
+      'https:///:@example.com/ok',
+      'https://example.com/ok with space',
     ]
     for (const badUrl of badRedirects) {
       await expect(

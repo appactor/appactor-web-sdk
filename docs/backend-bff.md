@@ -59,6 +59,10 @@ const appactor = createAppActor({
   basePath: '/api/billing',
 })
 
+// Note: `getOfferings()` fetches signed public catalog data directly from `https://api.appactor.com`
+// by default. Allow that origin in your CSP `connect-src`, seed with `initialOfferings`, or override
+// with `apiBaseUrl` if you proxy catalog requests through your own origin.
+
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
   // info is CustomerInfo | null
   console.log('premium:', appactor.hasEntitlement('premium', info))
@@ -139,10 +143,14 @@ function normalizeUpstreamError(payload: unknown, status: number) {
       ? (envelope.error as Record<string, unknown>)
       : undefined
   const requestId = typeof envelope?.requestId === 'string' ? envelope.requestId : crypto.randomUUID()
+  const isTransientStatus =
+    status === 408 || status === 429 || status === 502 || status === 503 || status === 504 || status >= 500
+  const fallbackCode =
+    status === 429 ? 'RATE_LIMITED' : isTransientStatus ? 'NETWORK_ERROR' : 'VALIDATION_ERROR'
   return {
-    code: typeof apiError?.code === 'string' ? apiError.code : status >= 500 ? 'NETWORK_ERROR' : 'VALIDATION_ERROR',
+    code: typeof apiError?.code === 'string' ? apiError.code : fallbackCode,
     message: typeof apiError?.message === 'string' ? apiError.message : `Request failed with status ${status}.`,
-    retryable: status === 429 || status >= 500 || apiError?.code === 'PAYMENT_NOT_CONFIRMED',
+    retryable: isTransientStatus || apiError?.code === 'PAYMENT_NOT_CONFIRMED',
     requestId,
     ...(apiError?.details !== undefined ? { details: apiError.details } : {}),
   }
