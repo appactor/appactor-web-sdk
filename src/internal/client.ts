@@ -14,6 +14,7 @@ import type {
   GetOfferingsOptions,
   GuestAppActorClient,
   GuestAppActorConfig,
+  MountCheckoutOptions,
   PortalOptions,
   RedemptionLinkOptions,
   RequestOptions,
@@ -25,6 +26,7 @@ import { fetchWebOfferings } from './catalog.js'
 import { startCheckout } from './checkout.js'
 import { createClientCore } from './core.js'
 import { fetchCustomerInfo, requestCustomerPortal } from './customer.js'
+import { mountCheckout } from './embedded-checkout.js'
 import { resumeCheckoutAttempt } from './polling.js'
 import { requestGuestRedemptionEmail, requestRedemptionLink } from './redemption.js'
 
@@ -56,6 +58,10 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
 
     getPendingCheckoutAttemptId(): string | null {
       return core.pendingCheckout.get()
+    },
+
+    mountCheckout(pkg: WebPackage, opts: MountCheckoutOptions) {
+      return mountCheckout(core, pkg, opts)
     },
 
     resumeCheckout(
