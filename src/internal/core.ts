@@ -3,6 +3,7 @@ import { createAbortedError } from './error-utils.js'
 import type { CustomerInfo, CustomerInfoListener } from '../types.js'
 import { createBillingRuntime, type BillingRuntime } from './billing.js'
 import { createHttpTransport, type HttpTransport } from './http.js'
+import { createPendingCheckout } from './session-storage.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_PLAUSIBLE_TIMESTAMP,
@@ -78,6 +79,7 @@ export interface ClientCore {
   readonly config: NormalizedConfig
   readonly http: HttpTransport
   readonly billing: BillingRuntime
+  readonly pendingCheckout: ReturnType<typeof createPendingCheckout>
   getEpoch(): number
   isDestroyed(): boolean
   isClockCalibrated(): boolean
@@ -132,6 +134,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     config,
     http,
     billing: undefined as unknown as BillingRuntime,
+    pendingCheckout: createPendingCheckout(config),
 
     getEpoch(): number {
       return epoch
@@ -251,6 +254,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return false
       }
       latestCommittedInfoSeq = seq
+      if (config.session === 'backend') core.pendingCheckout.clear()
       const hadSnapshot = customerInfo !== null
       customerInfo = null
       if (notify && hadSnapshot) {
@@ -283,6 +287,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
 
     advanceEpoch(): number {
       epoch += 1
+      core.pendingCheckout.clear()
       abortControllers(activeControllers)
       return epoch
     },
@@ -299,6 +304,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return
       }
       destroyed = true
+      core.pendingCheckout.destroy()
       epoch += 1
       customerInfo = null
       abortControllers(activeControllers)

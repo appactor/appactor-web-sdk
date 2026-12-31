@@ -257,7 +257,132 @@ function installFakeSessionStorage(behavior?: { throwOnAccess?: boolean; throwOn
   }
 }
 
+describe('pending checkout storage', () => {
+  test('recovers by backend path across remounts and preserves a newer checkout on completion', async () => {
+    const restoreBrowser = installFakeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    try {
+      const config = {
+        session: 'backend', publicKey: PK, environment: 'sandbox', basePath: '/billing/private',
+      } as const
+      let attemptId = 'att_old'
+      const makeClient = () => createAppActor({
+        ...config,
+        fetch: async () => Response.json({ attemptId, url: 'https://checkout.stripe.com/pay', reused: true }),
+      })
+      const start = makeClient()
+      expect((await start.checkout(SAMPLE_PKG)).reused).toBe(true)
+      start.destroy()
+      expect(start.getPendingCheckoutAttemptId()).toBeNull()
+      expect(createAppActor({ ...config, basePath: '/other' }).getPendingCheckoutAttemptId()).toBeNull()
+
+      const next = makeClient()
+      const returning = createAppActor({
+        ...config,
+        fetch: async (url) => {
+          attemptId = 'att_new'
+          await next.checkout(SAMPLE_PKG)
+          return Response.json({
+            attemptId: url.split('/').pop(), environment: 'sandbox', offeringKey: 'web', packageKey: 'yearly',
+            status: 'failed', redemptionEligible: false, retryAfterMs: 0,
+          })
+        },
+      })
+      expect(returning.getPendingCheckoutAttemptId()).toBe('att_old')
+      expect((await returning.resumeCheckout()).attemptId).toBe('att_old')
+      expect(returning.getPendingCheckoutAttemptId()).toBe('att_new')
+      const [key] = storage.map.keys()
+      expect(key).toMatch(/^appactor:pending:backend:[0-9a-f]{16}:sandbox$/)
+      storage.map.set(key, '../bad')
+      expect(returning.getPendingCheckoutAttemptId()).toBeNull()
+      await expect(returning.resumeCheckout()).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR', message: expect.stringContaining('No pending checkout attemptId'),
+      })
+    } finally {
+      storage.restore()
+      restoreBrowser()
+    }
+  })
+
+  test('SSR keeps pending IDs per instance without reading or writing process-wide storage', async () => {
+    const restore = removeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    try {
+      const config = {
+        session: 'backend', publicKey: PK, environment: 'sandbox',
+        fetch: async () => Response.json({ attemptId: 'att_ssr', url: 'https://checkout.stripe.com/pay' }),
+      } as const
+      const client = createAppActor(config)
+      await client.checkout(SAMPLE_PKG)
+      expect(client.getPendingCheckoutAttemptId()).toBe('att_ssr')
+      expect(createAppActor(config).getPendingCheckoutAttemptId()).toBeNull()
+      client.destroy()
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      expect(storage.getReads()).toBe(0)
+      expect(storage.getWrites()).toBe(0)
+    } finally {
+      storage.restore()
+      restore()
+    }
+  })
+})
+
 describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
+  test('a direct account switch clears the tab ID before automatic polling can send it', async () => {
+    const kp = makeEd25519KeyPair()
+    const restoreBrowser = installFakeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    let token = makeJwt({ sub: 'user_A' })
+    let calls = 0
+    try {
+      const config = {
+        publicKey: PK, environment: 'sandbox', session: 'direct',
+        getToken: () => token,
+        signingPublicKey: kp.publicKeyBase64,
+      } as const
+      const client = createInternalAppActor({
+        ...config,
+        fetch: async (input, init) => {
+          calls += 1
+          return signedJsonResponse(kp, input, init, {
+            data: { attemptId: 'att_A', url: 'https://checkout.stripe.com/pay', reused: true },
+          })
+        },
+      })
+      const checkoutOptions = {
+        successUrl: 'https://example.com/success',
+        cancelUrl: 'https://example.com/cancel',
+        customerEmail: 'buyer@example.com',
+      }
+      await client.checkout(SAMPLE_PKG, checkoutOptions)
+      expect([...storage.map]).toEqual([
+        [expect.stringMatching(/^appactor:pending:direct:[0-9a-f]{16}:sandbox$/), 'att_A'],
+      ])
+      const otherKey = createInternalAppActor({ ...config, publicKey: 'pk_other' })
+      const production = createInternalAppActor({ ...config, environment: 'production' })
+      const guest = createAppActor({ publicKey: PK, environment: 'sandbox', session: 'guest' })
+      expect(createInternalAppActor(config).getPendingCheckoutAttemptId()).toBe('att_A')
+      expect(otherKey.getPendingCheckoutAttemptId()).toBeNull()
+      expect(production.getPendingCheckoutAttemptId()).toBeNull()
+      expect(guest.getPendingCheckoutAttemptId()).toBeNull()
+
+      token = makeJwt({ sub: 'user_B' })
+      await expect(client.resumeCheckout()).rejects.toMatchObject({ code: 'ABORTED' })
+      expect(calls).toBe(1)
+      expect(storage.map.size).toBe(0)
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+
+      // A fresh instance can detect sign-out before it has ever acquired a token.
+      await client.checkout(SAMPLE_PKG, checkoutOptions)
+      const signedOut = createInternalAppActor({ ...config, getToken: () => null })
+      await expect(signedOut.resumeCheckout()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+      expect(storage.map.size).toBe(0)
+    } finally {
+      storage.restore()
+      restoreBrowser()
+    }
+  })
+
   test("requires getToken callback when session is 'direct'", () => {
     const missingGetToken = {
       publicKey: PK,
@@ -356,6 +481,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       const checkout = await client.checkout(SAMPLE_PKG, { idempotencyKey: 'idem_direct_1' })
       expect(checkout).toEqual({
         attemptId: 'att_direct_1',
+        reused: false,
         url: 'https://checkout.stripe.com/c/pay/cs_test_1',
       })
       expect(seen[0].url).toBe(`${API_BASE}/v1/billing/me/checkout/sessions`)
@@ -389,8 +515,10 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       const events: unknown[] = []
       client.onCustomerInfoChanged((info) => events.push(info))
 
-      const attempt = await client.resumeCheckout('att_direct_1')
+      expect(client.getPendingCheckoutAttemptId()).toBe('att_direct_1')
+      const attempt = await client.resumeCheckout()
       expect(attempt.status).toBe('claimed')
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
       expect(attempt.customerInfo).toBe(client.getCustomerInfoSnapshot()!)
       expect(seen[1].url).toBe(`${API_BASE}/v1/billing/me/checkout/sessions/att_direct_1?environment=sandbox`)
       expect(seen[2].url).toBe(`${API_BASE}/v1/billing/me/entitlements?environment=sandbox`)
@@ -882,7 +1010,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
                 environment: 'sandbox',
                 expiresAt: 1790000000,
                 mode: 'subscription',
-                reused: false,
+                reused: true,
                 sessionId: 'cs_guest_1',
                 status: 'pending_payment',
                 url: 'https://checkout.stripe.com/c/pay/cs_guest_1',
@@ -935,6 +1063,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         locale: 'de-DE',
       })
       expect(checkout.attemptId).toBe('att_guest_1')
+      expect(checkout.reused).toBe(true)
       expect(checkout.storagePersisted).toBe(true)
       expect(seen[0].body).toMatchObject({
         customerEmail: 'guest@example.com',
@@ -943,20 +1072,25 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
 
       const pkHashPrefix = createHash('sha256').update(PK).digest('hex').slice(0, 16)
       const expectedKey = `appactor:guest:${pkHashPrefix}:sandbox`
-      expect(Array.from(storage.map.keys())).toEqual([expectedKey])
+      expect(storage.map.size).toBe(2)
+      const pendingKey = [...storage.map.keys()].find(key => key !== expectedKey)!
+      expect(pendingKey).toMatch(/^appactor:pending:guest:[0-9a-f]{16}:sandbox$/)
+      expect(storage.map.get(pendingKey)).toBe('att_guest_1')
       const guestSecret = storage.map.get(expectedKey)!
       expect(guestSecret).toMatch(/^[0-9a-f]{64}$/)
       expect(seen[0].headers.get('Authorization')).toBe(`Bearer ${guestSecret}`)
       expect(seen[0].credentials).toBe('omit')
       expect(seen[0].url).not.toContain(guestSecret)
 
-      const attempt = await client.resumeCheckout('att_guest_1')
+      const attempt = await client.resumeCheckout({ signal: new AbortController().signal })
       expect(attempt.status).toBe('claimable')
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      expect([...storage.map.keys()]).toEqual([expectedKey])
       expect(attempt.portalUrl).toBe('https://billing.stripe.com/p/login/sandbox_portal')
       expect(seen[1].url).toBe(`${API_BASE}/v1/billing/guest/checkout/sessions/att_guest_1?environment=sandbox`)
       expect(seen[1].headers.get('Authorization')).toBe(`Bearer ${guestSecret}`)
 
-      const link = await client.createRedemptionLink('att_guest_1', { regenerate: true })
+      const link = await client.createRedemptionLink(attempt.attemptId, { regenerate: true })
       expect(link).toEqual({ url: 'https://app.localhost:19418/redeem#token=abc123' })
       expect(seen[2].body).toEqual({
         environment: 'sandbox',
@@ -1017,7 +1151,12 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
           session: 'guest',
           signingPublicKey: kp.publicKeyBase64,
           fetch: async (input, init) => signedJsonResponse(kp, input, init, {
-            data: { attemptId: 'att_mem', url: 'https://checkout.stripe.com/c/pay/guest' },
+            data: init?.method === 'POST'
+              ? { attemptId: 'att_mem', url: 'https://checkout.stripe.com/c/pay/guest' }
+              : {
+                  attemptId: 'att_mem', environment: 'sandbox', offeringKey: 'web', packageKey: 'yearly',
+                  status: 'expired', redemptionEligible: false, retryAfterMs: 0,
+                },
           }),
         })
         const result = await client.checkout(SAMPLE_PKG, {
@@ -1025,6 +1164,10 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
           cancelUrl: 'https://example.com/cancel',
         })
         expect(result.storagePersisted).toBe(false)
+        expect(client.getPendingCheckoutAttemptId()).toBe('att_mem')
+        expect((await client.resumeCheckout()).status).toBe('expired')
+        expect(client.getPendingCheckoutAttemptId()).toBeNull()
+        expect((await client.resumeCheckout(result.attemptId)).status).toBe('expired')
         expect(storage.map.size).toBe(0)
       } finally {
         storage.restore()

@@ -79,6 +79,13 @@ export interface WebOfferingsResult {
   readonly offerings: readonly WebOffering[]
 }
 
+export interface CheckoutResult {
+  readonly attemptId: string
+  readonly url: string
+  /** True when the server returned an existing checkout session. */
+  readonly reused: boolean
+}
+
 export interface CheckoutAttempt {
   readonly attemptId: string
   readonly environment: AppActorEnvironment
@@ -229,8 +236,12 @@ export type CustomerInfoListener = (info: CustomerInfo | null) => void
 interface BaseAppActorClient {
   /** Uses initialOfferings once unless forceRefresh is true. Otherwise fetches and verifies the signed catalog on each call. */
   getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult>
-  /** Polls a checkout attempt until it leaves `pending_payment` or polling finishes. */
-  resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
+  /** Returns this tab's pending checkout ID, or null if none is available. */
+  getPendingCheckoutAttemptId(): string | null
+  /** Polls this tab's pending checkout. Rejects with VALIDATION_ERROR if there is none. */
+  resumeCheckout(opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
+  /** Polls an explicit attempt, defaulting to this tab's pending checkout if omitted. */
+  resumeCheckout(attemptId?: string, opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
   /** Aborts in-flight requests and releases listeners for this client instance. */
   destroy(): void
 }
@@ -243,7 +254,7 @@ interface RedemptionEmailClient {
 export interface BackendAppActorClient extends BaseAppActorClient, RedemptionEmailClient {
   readonly session: 'backend'
   /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
-  checkout(pkg: WebPackage, opts?: BackendCheckoutOptions): Promise<{ readonly attemptId: string; readonly url: string }>
+  checkout(pkg: WebPackage, opts?: BackendCheckoutOptions): Promise<CheckoutResult>
   /** Creates a redemption link for a claimable guest checkout attempt (call only on user action). */
   createRedemptionLink(attemptId: string, opts?: BackendRedemptionLinkOptions): Promise<{ readonly url: string }>
   /** Fetches the current customer's entitlements and subscriptions and updates the snapshot. */
@@ -259,7 +270,7 @@ export interface BackendAppActorClient extends BaseAppActorClient, RedemptionEma
 export interface DirectAppActorClient extends BaseAppActorClient {
   readonly session: 'direct'
   /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
-  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<{ readonly attemptId: string; readonly url: string }>
+  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<CheckoutResult>
   /** Fetches the current customer's entitlements and subscriptions and updates the snapshot. */
   getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo>
   /** Returns the same frozen snapshot until refreshed or cleared, or `null` if unavailable. */
@@ -273,9 +284,7 @@ export interface DirectAppActorClient extends BaseAppActorClient {
 export interface GuestAppActorClient extends BaseAppActorClient, RedemptionEmailClient {
   readonly session: 'guest'
   /** Creates a Stripe Checkout session and reports whether this tab can recover the guest session. */
-  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<{
-    readonly attemptId: string
-    readonly url: string
+  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<CheckoutResult & {
     /** False when the guest secret is only in memory and will be lost on redirect. */
     readonly storagePersisted: boolean
   }>

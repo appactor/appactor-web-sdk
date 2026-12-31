@@ -8,6 +8,7 @@ import type {
   CheckoutAttempt,
   CheckoutAttemptStatus,
   CheckoutOptions,
+  CheckoutResult,
   CheckoutStatusResult,
   CustomerEntitlement,
   CustomerInfo,
@@ -22,6 +23,7 @@ import type {
   WebUtmParams,
 } from '../types.js'
 import { type ClientCore } from './core.js'
+import { isPendingAttemptId } from './session-storage.js'
 import { combineAbortSignals, isAuthRequiredResponse, type HttpResponse } from './http.js'
 
 const MAX_UTM_VALUE_LENGTH = 200
@@ -646,11 +648,26 @@ export function parseCustomerInfo(
   }
 }
 
+function finishCheckout(
+  core: ClientCore,
+  { data, requestId }: Pick<HttpResponse<unknown>, 'data' | 'requestId'>,
+): CheckoutResult {
+  if (!isPlainObject(data) || !isPendingAttemptId(data.attemptId)) {
+    throw validationError('Invalid checkout response or attemptId.', requestId)
+  }
+  if (data.reused !== undefined && typeof data.reused !== 'boolean') {
+    throw validationError('Invalid reused flag in checkout response.', requestId)
+  }
+  const url = requireValidUrl(data.url, 'url', requestId, core.config.environment)
+  core.pendingCheckout.set(data.attemptId)
+  return { attemptId: data.attemptId, url, reused: data.reused ?? false }
+}
+
 export async function startCheckout(
   core: ClientCore,
   pkg: WebPackage,
   opts?: CheckoutOptions,
-): Promise<{ readonly attemptId: string; readonly url: string }> {
+): Promise<CheckoutResult> {
   const rawOpts = opts as AnyCheckoutOptions | undefined
   core.assertActive(rawOpts?.signal)
   assertSessionAllowed(core, 'checkout()', ['backend', 'direct', 'guest'])
@@ -704,13 +721,7 @@ export async function startCheckout(
       throw customerEmail ? redactEmailFromError(err, customerEmail) : err
     }
     assertStillActive(core, requestEpoch, rawOpts?.signal, res.requestId)
-    if (!isPlainObject(res.data)) {
-      throw validationError('Invalid checkout response.', res.requestId)
-    }
-    return {
-      attemptId: requireNonEmptyString(res.data.attemptId, 'attemptId', res.requestId),
-      url: requireValidUrl(res.data.url, 'url', res.requestId, core.config.environment),
-    }
+    return finishCheckout(core, res)
   }
 
   if (rawOpts?.mode !== undefined) {
@@ -746,24 +757,25 @@ export async function startCheckout(
     throw customerEmail ? redactEmailFromError(err, customerEmail) : err
   }
   assertStillActive(core, res.epoch, rawOpts?.signal, res.requestId)
-  if (!isPlainObject(res.data)) {
-    throw validationError('Invalid checkout response.', res.requestId)
-  }
-  return {
-    attemptId: requireNonEmptyString(res.data.attemptId, 'attemptId', res.requestId),
-    url: requireValidUrl(res.data.url, 'url', res.requestId, core.config.environment),
-  }
+  return finishCheckout(core, res)
 }
 
 export async function resumeCheckoutAttempt(
   core: ClientCore,
-  attemptId: string,
-  opts?: ResumeCheckoutOptions,
+  attemptIdOrOpts?: string | ResumeCheckoutOptions,
+  options?: ResumeCheckoutOptions,
 ): Promise<CheckoutStatusResult> {
+  const optionsOnly =
+    typeof attemptIdOrOpts === 'object' && attemptIdOrOpts !== null && !Array.isArray(attemptIdOrOpts)
+  const opts = optionsOnly ? attemptIdOrOpts : options
   core.assertActive(opts?.signal)
   assertSessionAllowed(core, 'resumeCheckout()', ['backend', 'direct', 'guest'])
   let pollEpoch = core.getEpoch()
-  const id = validateAttemptId(attemptId)
+  const implicit = optionsOnly || attemptIdOrOpts === undefined
+  const id = implicit ? core.pendingCheckout.get() : validateAttemptId(attemptIdOrOpts)
+  if (id === null) {
+    throw validationError('No pending checkout attemptId was found. Pass an explicit attemptId to resumeCheckout().')
+  }
   const encodedId = encodeURIComponent(id)
   const env = core.config.environment
 
@@ -792,7 +804,8 @@ export async function resumeCheckoutAttempt(
           path: `${prefix}/${encodedId}?environment=${encodeURIComponent(env)}`,
           method: 'GET',
           signal: opts?.signal,
-          ...(i > 0 ? { expectedEpoch: pollEpoch } : {}),
+          // Never send an implicitly selected ID under a newly acquired identity.
+          ...(implicit || i > 0 ? { expectedEpoch: pollEpoch } : {}),
           onAttemptStart(attemptEpoch) {
             if (i === 0) {
               pollEpoch = attemptEpoch
@@ -828,6 +841,7 @@ export async function resumeCheckoutAttempt(
     if (latest.attemptId !== id) {
       throw validationError('Checkout attempt ID in response does not match requested attemptId.', requestId)
     }
+    if (latest.status !== 'pending_payment') core.pendingCheckout.clear(id)
     if (opts?.onUpdate) {
       opts.onUpdate({ ...latest })
     }

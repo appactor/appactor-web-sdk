@@ -49,8 +49,15 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       return fetchWebOfferings(core, opts)
     },
 
-    resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult> {
-      return resumeCheckoutAttempt(core, attemptId, opts)
+    getPendingCheckoutAttemptId(): string | null {
+      return core.pendingCheckout.get()
+    },
+
+    resumeCheckout(
+      attemptIdOrOpts?: string | ResumeCheckoutOptions,
+      opts?: ResumeCheckoutOptions,
+    ): Promise<CheckoutStatusResult> {
+      return resumeCheckoutAttempt(core, attemptIdOrOpts, opts)
     },
 
     destroy(): void {

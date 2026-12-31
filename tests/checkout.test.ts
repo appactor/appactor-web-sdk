@@ -143,6 +143,26 @@ function installFakeDocument(initialHidden: boolean) {
 }
 
 describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSession()', () => {
+  test('invalid checkout data never replaces a valid pending ID', async () => {
+    const valid = { attemptId: 'att_valid', url: 'https://checkout.stripe.com/pay' }
+    let data: unknown = valid
+    const client = createAppActor({
+      publicKey: 'pk_test', session: 'backend', environment: 'sandbox',
+      fetch: async () => jsonResponse(data),
+    })
+    await client.checkout(SAMPLE_PKG)
+    for (const bad of [
+      { ...valid, attemptId: 'buyer@example.com' },
+      { ...valid, attemptId: '../bad' },
+      { ...valid, attemptId: 'att_next', reused: 'false' },
+      { ...valid, attemptId: 'att_next', url: 'invalid' },
+    ]) {
+      data = bad
+      await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+      expect(client.getPendingCheckoutAttemptId()).toBe('att_valid')
+    }
+  })
+
   test('sends exact URLs, methods, CSRF, Idempotency-Key, credentials, and bodies', async () => {
     const seen: CapturedRequest[] = []
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -188,6 +208,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     const started1 = await client.checkout(SAMPLE_PKG)
     expect(started1).toEqual({
       attemptId: 'att_01',
+      reused: false,
       url: 'https://checkout.stripe.com/c/pay/cs_test_1',
     })
     expect(seen[0].url).toBe('/api/billing/checkout')
@@ -646,14 +667,18 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         environment: 'sandbox',
         session: 'backend',
         initialCustomerInfo: makeCustomerInfo(),
-        fetch: async () => jsonResponse({ code }, 401),
+        fetch: async (_, init) => init?.method === 'POST'
+          ? jsonResponse({ attemptId: 'att_401', url: 'https://checkout.stripe.com/pay' })
+          : jsonResponse({ code }, 401),
       })
+      await client.checkout(SAMPLE_PKG)
       const initial = client.getCustomerInfoSnapshot()
       const events: Array<CustomerInfo | null> = []
       client.onCustomerInfoChanged((info) => events.push(info))
 
       await expect(client.resumeCheckout('att_401')).rejects.toMatchObject({ code, status: 401 })
       expect(client.getCustomerInfoSnapshot()).toBe(code === 'INVALID_API_KEY' ? initial : null)
+      expect(client.getPendingCheckoutAttemptId()).toBe(code === 'INVALID_API_KEY' ? 'att_401' : null)
       expect(events).toEqual(code === 'INVALID_API_KEY' ? [] : [null])
     })
   }
@@ -667,6 +692,9 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         environment: 'sandbox',
         session: 'backend',
         fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === 'POST') {
+            return jsonResponse({ attemptId: 'att_01J9ZK50', url: 'https://checkout.stripe.com/pay' })
+          }
           const url = String(input)
           urls.push(url)
           const headers = new Headers(init?.headers)
@@ -680,7 +708,8 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         }) as typeof fetch,
       })
 
-      const result = await client.resumeCheckout('att_01J9ZK50', {
+      await client.checkout(SAMPLE_PKG)
+      const result = await client.resumeCheckout(undefined, {
         onUpdate(attempt) {
           // @ts-expect-error simulate mutation of a readonly attempt by a JavaScript listener
           attempt.offeringKey = 'mutated_by_listener'
@@ -697,6 +726,7 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       }
       expect(result.status).toBe(status)
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
       expect(result.offeringKey).toBe('example_web_sandbox')
       expect(updates).toHaveLength(1)
     }
@@ -725,14 +755,18 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         publicKey: 'pk_sandbox_123',
         environment: 'sandbox',
         session: 'backend',
-        fetch: (async () => {
+        fetch: async (_, init) => {
+          if (init?.method === 'POST') {
+            return jsonResponse({ attemptId: 'att_01J9ZK50', url: 'https://checkout.stripe.com/pay' })
+          }
           count += 1
           events.push(`fetch:${count}`)
           return jsonResponse(makeAttempt('pending_payment', { retryAfterMs: 9999 }))
-        }) as unknown as typeof fetch,
+        },
       })
 
-      const result = await client.resumeCheckout('att_01J9ZK50', {
+      await client.checkout(SAMPLE_PKG)
+      const result = await client.resumeCheckout({
         onUpdate(attempt) {
           updates.push(attempt.status)
         },
@@ -753,6 +787,7 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         'pending_payment',
       ])
       expect(result.status).toBe('pending_payment')
+      expect(client.getPendingCheckoutAttemptId()).toBe(result.attemptId)
     } finally {
       timeoutSpy.mockRestore()
     }

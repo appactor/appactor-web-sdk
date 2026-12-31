@@ -89,20 +89,18 @@ const unsubscribe = appactor.onCustomerInfoChanged((info) => {
 try {
   const { currentOffering } = await appactor.getOfferings()
   const pkg = currentOffering?.packages[0]
-  if (pkg) {
+  const checkout = new URLSearchParams(window.location.search).get('checkout')
+  if (checkout === 'return' && appactor.getPendingCheckoutAttemptId()) {
+    await appactor.resumeCheckout()
+  } else if (!checkout && pkg) {
     console.log(pkg.displayName, formatPackagePrice(pkg, 'en-US'))
-    const { attemptId, url } = await appactor.checkout(pkg, {
+    const { url } = await appactor.checkout(pkg, {
       successUrl: `${window.location.origin}/pricing?checkout=return`,
       cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
       customerEmail: 'buyer@example.com',
       locale: 'en',
       utm: readUtmParams(),
     })
-    try {
-      sessionStorage.setItem('last_attempt_id', attemptId)
-    } catch {
-      // ignore blocked storage
-    }
     window.location.assign(url)
   }
 
@@ -142,34 +140,23 @@ async function startGuestCheckout() {
   if (!pkg) return
 
   console.log(pkg.displayName, formatPackagePrice(pkg, 'en-US'))
-  const { attemptId, url } = await appactor.checkout(pkg, {
+  const { url, storagePersisted } = await appactor.checkout(pkg, {
     successUrl: `${window.location.origin}/redeem`,
     cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
     customerEmail: 'buyer@example.com',
     locale: 'en',
     utm: readUtmParams(),
   })
-  try {
-    sessionStorage.setItem('last_attempt_id', attemptId)
-  } catch {
-    // ignore blocked storage
+  if (!storagePersisted) {
+    throw new Error('Allow session storage to keep your guest session during checkout.')
   }
   window.location.assign(url)
 }
 
 // 2. Return page (/redeem): poll status and bind redemption to a user click
 async function handleCheckoutReturn(redeemButton: HTMLButtonElement) {
-  const params = new URLSearchParams(window.location.search)
-  let storedAttemptId: string | null = null
-  try {
-    storedAttemptId = sessionStorage.getItem('last_attempt_id')
-  } catch {
-    // ignore blocked storage
-  }
-  const attemptId = params.get('attemptId') ?? storedAttemptId
-  if (!attemptId) return
-
-  const attempt = await appactor.resumeCheckout(attemptId)
+  if (!appactor.getPendingCheckoutAttemptId()) return
+  const attempt = await appactor.resumeCheckout()
   if (attempt.portalUrl) {
     console.log('Manage subscription:', attempt.portalUrl)
   }
@@ -224,8 +211,9 @@ async function recoverByEmail(email: string) {
 - `AppActorError`, `isAppActorError(err)` — normalized error class and cross-realm type guard. `requestId` is the server request ID or `null` when absent. HTTP 5xx errors default to `SERVER_ERROR`. Connection failures and timeouts use `NETWORK_ERROR`.
 - `WebPackage` fields — includes `productType` (`'subscription' | 'non_consumable'`), `trialPeriodDays` (`number | null`), and `allowPromotionCodes` (`boolean`), with defaults for omitted metadata.
 - `getOfferings(opts?)` — uses `initialOfferings` once if supplied. Pass `{ forceRefresh: true }` to discard that seed. Every call without a seed fetches and verifies the signed catalog.
-- `checkout(pkg, opts?)` — creates a Stripe Checkout session with `BackendCheckoutOptions` or `BrowserCheckoutOptions` for direct and guest. In `guest` mode, check `storagePersisted` before redirecting. If false, the guest secret is only in memory and will be lost on navigation.
-- `resumeCheckout(attemptId, opts?)` — polls checkout status with visibility-aware backoff. `retryAfterMs` is a hint for follow-up polling. Guest reads include `portalUrl` when configured. For a `claimed` checkout in `backend` or `direct` mode, the result includes `customerInfo` if the refresh succeeds.
+- `checkout(pkg, opts?)` — returns `{ attemptId, url, reused }`. The server sets `reused` when it returns an existing Stripe Checkout session. It defaults to `false` if omitted. In `guest` mode, check `storagePersisted` before redirecting. If false, the guest secret is only in memory and will be lost on navigation.
+- `getPendingCheckoutAttemptId()` — returns the pending ID for this tab or `null`. The SDK saves only the ID in the pending entry in `sessionStorage`. With storage blocked, the ID lives in memory on this client. After navigating, pass the ID explicitly if available.
+- `resumeCheckout(opts?)` or `resumeCheckout(attemptId?, opts?)` — polls checkout status with visibility-aware backoff. Omitting the ID uses the pending checkout or raises `VALIDATION_ERROR` if none exists. Terminal results clear the matching pending ID and still include `attemptId` for redemption. `retryAfterMs` is a hint for follow-up polling. Guest reads include `portalUrl` when configured. For a `claimed` checkout in `backend` or `direct` mode, the result includes `customerInfo` if the refresh succeeds.
 - `createRedemptionLink(attemptId, opts?)` — returns `{ url }` for a guest purchase redemption link (`BackendRedemptionLinkOptions` / `GuestRedemptionLinkOptions`; call only on explicit user action).
 - `requestRedemptionEmail(email, opts?)` — requests a guest activation email without requiring or minting a guest session in `guest` and `backend` modes. Returns `{ accepted: true }` when enabled. Backend mode requires the [BFF recovery route](./docs/backend-bff.md).
 - `getCustomerInfo(opts?)` — fetches entitlements. In `backend` mode, an explicit 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` clears the snapshot, including during `resumeCheckout()`. In `direct` mode these codes can trigger one forced token refresh. An unsigned direct 401 cannot clear the snapshot. `INVALID_API_KEY` never triggers a token refresh or clears the snapshot.
