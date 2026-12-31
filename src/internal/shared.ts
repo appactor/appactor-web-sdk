@@ -1,5 +1,6 @@
 import { AppActorError, isAppActorError } from '../errors.js'
 import type { ClientCore } from './core.js'
+import { redactErrorShape } from './error-redaction.js'
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -18,47 +19,20 @@ export function monotonicMs(): number {
 // Match credentials literally and email addresses case-insensitively.
 export function redactSecretFromError(err: unknown, secret: string): unknown {
   if (!isAppActorError(err)) return err
-  const requestId = secret && err.requestId?.includes(secret) ? null : err.requestId
-  return redactError(err, secret, requestId)
+  return redactError(err, secret)
 }
 
 export function redactEmailFromError(err: unknown, email: string): unknown {
   if (!email || !isAppActorError(err)) return err
   const escaped = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return redactError(err, new RegExp(escaped, 'gi'), err.requestId)
+  return redactError(err, new RegExp(escaped, 'gi'))
 }
 
-function redactError(err: AppActorError, pattern: string | RegExp, requestId: string | null): AppActorError {
-  let changed = requestId !== err.requestId
-  function redactText(text: string): string {
-    if (!pattern) return text
-    const next = text.replaceAll(pattern, '[redacted]')
-    if (next !== text) changed = true
-    return next
-  }
-
-  function redactValue(value: unknown): unknown {
-    if (typeof value === 'string') return redactText(value)
-    if (Array.isArray(value)) return value.map(redactValue)
-    if (isPlainObject(value)) {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactValue(item)]))
-    }
-    return value
-  }
-
-  const message = redactText(err.message)
-  const details = pattern ? redactValue(err.details) as AppActorError['details'] : err.details
+function redactError(err: AppActorError, pattern: string | RegExp): AppActorError {
+  const safe = redactErrorShape(err, pattern)
   // A fetch error's cause may contain the original request, even when the message is safe.
-  if (!changed && !('cause' in err) && err.cause === undefined) return err
-  return new AppActorError({
-    code: err.code,
-    message,
-    retryable: err.retryable,
-    requestId,
-    status: err.status,
-    retryAfterMs: err.retryAfterMs,
-    details,
-  })
+  if (safe === err && !('cause' in err)) return err
+  return new AppActorError(safe)
 }
 
 export function createAbortedError(

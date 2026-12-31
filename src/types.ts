@@ -233,6 +233,54 @@ export interface BrowserCheckoutOptions extends BaseCheckoutOptions {
 
 export type CheckoutOptions = BackendCheckoutOptions | BrowserCheckoutOptions
 
+/** The subset of Stripe.js needed for Embedded Checkout, across Stripe.js versions. */
+export interface StripeLike {
+  createEmbeddedCheckoutPage?(options: {
+    fetchClientSecret: () => Promise<string>
+    onComplete: () => void
+  }): Promise<{
+    mount(target: string | HTMLElement): void
+    unmount(): void
+    destroy(): void
+  }>
+  initEmbeddedCheckout?: StripeLike['createEmbeddedCheckoutPage']
+}
+
+export interface MountCheckoutOptions extends BaseCheckoutOptions {
+  /** Absolute callback URL for payment methods that redirect away from the page. */
+  returnUrl: string
+  /** Defaults to if_required. */
+  redirectOnCompletion?: 'if_required' | 'always'
+  /** Omit to mount later with handle.mount(). */
+  container?: string | HTMLElement
+  /** Overrides the Stripe publishable key supplied by the server. */
+  publishableKey?: string
+  /** Supply an initialized Stripe instance to skip script injection. */
+  stripe?: StripeLike
+  scriptNonce?: string
+  /** Only supported in backend sessions. */
+  mode?: 'account' | 'guest'
+  /** Called after inline completion. Use checkout events for server-confirmed status. */
+  onComplete?: () => void
+}
+
+export interface EmbeddedCheckoutReadyResult {
+  readonly attemptId: string
+  readonly checkoutSessionId: string
+  readonly reused: boolean
+  /** Guest sessions only. False if the guest secret is held only in memory. */
+  readonly storagePersisted?: boolean
+}
+
+export interface EmbeddedCheckoutHandle {
+  /** Resolves after Stripe initializes and the optional container is mounted. */
+  readonly ready: Promise<EmbeddedCheckoutReadyResult>
+  mount(target: string | HTMLElement): Promise<void>
+  unmount(): Promise<void>
+  /** Aborts setup and releases this instance. Safe to call repeatedly. */
+  destroy(): Promise<void>
+}
+
 export type ResumeCheckoutOptions = RequestOptions
 
 export interface BackendRedemptionLinkOptions extends RequestOptions {
@@ -265,7 +313,7 @@ export type PortalOptions = BackendPortalOptions | DirectPortalOptions
 
 export type CustomerInfoListener = (info: CustomerInfo | null) => void
 
-interface BaseAppActorClient {
+interface BaseAppActorClient<MountOptions = Omit<MountCheckoutOptions, 'mode'>> {
   /** Captures a new campaign when enabled. Defaults to the current URL and preserves direct visits. */
   captureUtm(input?: string | URL | URLSearchParams): WebUtmParams | undefined
   /** Returns the unexpired campaign when collection is allowed. */
@@ -276,6 +324,8 @@ interface BaseAppActorClient {
   onCheckoutEvent(listener: CheckoutEventListener): () => void
   /** Uses initialOfferings once unless forceRefresh is true. Otherwise fetches and verifies the signed catalog on each call. */
   getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult>
+  /** Starts Embedded Checkout and immediately returns a handle for setup and cleanup. */
+  mountCheckout(pkg: WebPackage, opts: MountOptions): EmbeddedCheckoutHandle
   /** Returns this tab's pending checkout ID, or null if none is available. */
   getPendingCheckoutAttemptId(): string | null
   /** Polls this tab's pending checkout. Rejects with VALIDATION_ERROR if there is none. */
@@ -291,7 +341,7 @@ interface RedemptionEmailClient {
   requestRedemptionEmail(email: string, opts?: RequestOptions): Promise<{ readonly accepted: true }>
 }
 
-export interface BackendAppActorClient extends BaseAppActorClient, RedemptionEmailClient {
+export interface BackendAppActorClient extends BaseAppActorClient<MountCheckoutOptions>, RedemptionEmailClient {
   readonly session: 'backend'
   /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
   checkout(pkg: WebPackage, opts?: BackendCheckoutOptions): Promise<CheckoutResult>
