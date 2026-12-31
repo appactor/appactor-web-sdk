@@ -168,8 +168,8 @@ export async function handleCheckoutReturn(
 }
 
 async function redeem(attemptId: string) {
-  // Use a dedicated allowlisted subdomain (e.g. go.example.com) so iOS Safari opens Universal Links.
-  const bounceBaseUrl = 'https://go.example.com/redeem'
+  // Matches the Sandbox allowlist entry above; use https://go.example.com/redeem in production so iOS Safari opens Universal Links.
+  const bounceBaseUrl = 'http://go.localhost:3000/redeem'
   try {
     const { url } = await appactor.createRedemptionLink(attemptId, { bounceBaseUrl })
     window.location.assign(url)

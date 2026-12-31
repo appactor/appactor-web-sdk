@@ -9,6 +9,7 @@ import type {
 } from '../types.js'
 import type { ClientCore } from './core.js'
 import { fetchCustomerInfo } from './customer.js'
+import { isConfirmedNotFoundError } from './error-utils.js'
 import { requestBackendJson } from './http.js'
 import { isPendingAttemptId } from './session-storage.js'
 import {
@@ -312,7 +313,7 @@ export async function resumeCheckoutAttempt(
       if (!canRetry) {
         if (
           isAppActorError(err) &&
-          err.code === 'NOT_FOUND' &&
+          isConfirmedNotFoundError(err) &&
           !isCancelled(core, pollEpoch, opts?.signal) &&
           core.pendingCheckout.get() === id
         ) {

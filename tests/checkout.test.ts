@@ -1452,6 +1452,60 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
     expect(client.getPendingCheckoutAttemptId()).toBeNull()
   })
 
+  test('resumeCheckout() clears pendingCheckout on structured JSON 404 NOT_FOUND and preserves it on proxy/CDN HTML or codeless 404', async () => {
+    let responseMode: 'html' | 'codeless-json' | 'json-not-found' = 'html'
+    const client = createAppActor({
+      publicKey: 'pk_404_proxy_guard',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async (_input, init) => {
+        if (init?.method === 'POST') {
+          return jsonResponse({ attemptId: 'att_proxy_guard', url: 'https://checkout.stripe.com/pay' })
+        }
+        if (responseMode === 'html') {
+          return new Response('<html><body>404 Not Found</body></html>', {
+            status: 404,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          })
+        }
+        if (responseMode === 'codeless-json') {
+          return jsonResponse({ message: 'Not Found' }, 404)
+        }
+        return jsonResponse(
+          { code: 'NOT_FOUND', message: 'Checkout session attempt not found.' },
+          404,
+        )
+      },
+    })
+
+    await client.checkout(SAMPLE_PKG)
+    expect(client.getPendingCheckoutAttemptId()).toBe('att_proxy_guard')
+
+    // (b) Proxy/CDN HTML 404 without JSON body must NOT clear pendingCheckout
+    await expect(client.resumeCheckout()).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+    })
+    expect(client.getPendingCheckoutAttemptId()).toBe('att_proxy_guard')
+
+    // Codeless JSON 404 must NOT clear pendingCheckout
+    responseMode = 'codeless-json'
+    await expect(client.resumeCheckout()).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+    })
+    expect(client.getPendingCheckoutAttemptId()).toBe('att_proxy_guard')
+
+    // (a) Structured server JSON 404 NOT_FOUND clears matching pendingCheckout
+    responseMode = 'json-not-found'
+    await expect(client.resumeCheckout()).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+      message: 'Checkout session attempt not found.',
+    })
+    expect(client.getPendingCheckoutAttemptId()).toBeNull()
+  })
+
   test('clearPendingCheckout() clears pending ID, is idempotent, and is a no-op after destroy()', async () => {
     const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
     const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
