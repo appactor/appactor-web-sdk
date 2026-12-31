@@ -13,7 +13,7 @@ Use `session: 'guest'` for no-login web purchases against `/v1/billing/guest/*`,
 
 - **Per-tab guest session:** On the first guest request, the SDK lazily generates a high-entropy secret and stores it in first-party `sessionStorage`, scoped to your publishable key and environment. If `sessionStorage` is blocked or throws, it falls back to memory for the current instance.
 - **No secret in URLs:** The guest session secret is sent only in the `Authorization` header with `credentials: 'omit'` and is redacted from thrown `AppActorError` messages and `details`.
-- **Disabled personal APIs:** `getCustomerInfo`, `getCustomerInfoSnapshot`, `onCustomerInfoChanged`, `hasEntitlement`, and `openCustomerPortal` are omitted from `GuestAppActorClient` in TypeScript and are not attached at runtime (`'getCustomerInfo' in client === false`). Use `attempt.portalUrl` from `resumeCheckout()` instead.
+- **Disabled personal APIs:** `getCustomerInfo`, `getCustomerInfoSnapshot`, `onCustomerInfoChanged`, and `createPortalSession` are omitted from `GuestAppActorClient` in TypeScript and are not attached at runtime (`'getCustomerInfo' in client === false`). Use `attempt.portalUrl` from `resumeCheckout()` instead.
 - **Permanent portal login URL (`portalUrl`):** When **Customer portal URL** is configured for the environment, `resumeCheckout()` returns Stripe's permanent per-environment Customer Portal login URL on `CheckoutAttempt.portalUrl` (`string | null | undefined`).
 - **Strict environment isolation:** `sandbox` never falls back to `production` (separate `environment`, storage scope, offerings, and `portalUrl`).
 - **No global cross-browser dedup claim:** Because the guest session lives in per-tab `sessionStorage`, duplicate-purchase prevention is not guaranteed across separate browsers, devices, or tabs.
@@ -106,19 +106,19 @@ function renderAttempt(attempt: CheckoutAttempt) {
     // Attach createRedemptionLink() to an explicit user button click (never run on page load/GET).
     redeemButton.onclick = async () => {
       try {
-        const { redemptionUrl } = await appactor.createRedemptionLink(attempt.attemptId, {
+        const { url } = await appactor.createRedemptionLink(attempt.attemptId, {
           bounceBaseUrl: 'https://go.example.com/redeem', // dedicated allowlisted subdomain recommended for iOS Universal Links
         })
-        window.location.assign(redemptionUrl)
+        window.location.assign(url)
       } catch (err) {
         if (isAppActorError(err) && err.code === 'VALIDATION_ERROR' && err.details?.upstreamCode === 'CONFLICT') {
           // An active link already exists; ask the buyer for confirmation before revoking it.
           if (!window.confirm('An active activation link already exists. Replace it?')) return
-          const { redemptionUrl } = await appactor.createRedemptionLink(attempt.attemptId, {
+          const { url } = await appactor.createRedemptionLink(attempt.attemptId, {
             bounceBaseUrl: 'https://go.example.com/redeem',
             regenerate: true, // revokes the prior active link and issues a new one
           })
-          window.location.assign(redemptionUrl)
+          window.location.assign(url)
           return
         }
         throw err

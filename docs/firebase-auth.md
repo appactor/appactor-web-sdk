@@ -38,7 +38,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 
 ```ts
 import { getAuth } from 'firebase/auth'
-import { createAppActor, isAppActorError } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, isAppActorError } from '@appactor/web'
 
 const auth = getAuth()
 
@@ -56,7 +56,7 @@ const appactor = createAppActor({
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
   // info is CustomerInfo | null (null when cleared on sign-out or account switch)
-  const isPremium = appactor.hasEntitlement('premium', info)
+  const isPremium = hasActiveEntitlement(info, 'premium')
   console.log({ isPremium })
 })
 ```
@@ -112,8 +112,8 @@ async function handleCheckoutReturn() {
       // ignore blocked storage
     }
     const info = await appactor.getCustomerInfo()
-    if (appactor.hasEntitlement('premium', info)) {
-      const { url: portalUrl } = await appactor.openCustomerPortal({
+    if (hasActiveEntitlement(info, 'premium')) {
+      const { url: portalUrl } = await appactor.createPortalSession({
         returnUrl: `${window.location.origin}/account`,
       })
       console.log(portalUrl)

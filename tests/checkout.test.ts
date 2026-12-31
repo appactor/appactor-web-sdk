@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import {
   AppActorError,
   createAppActor,
+  hasActiveEntitlement,
   isAppActorError,
   type BackendAppActorClient,
   type CheckoutAttempt,
@@ -141,7 +142,7 @@ function installFakeDocument(initialHidden: boolean) {
   }
 }
 
-describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPortal()', () => {
+describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSession()', () => {
   test('sends exact URLs, methods, CSRF, Idempotency-Key, credentials, and bodies', async () => {
     const seen: CapturedRequest[] = []
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -233,9 +234,9 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
       client.checkout(SAMPLE_PKG, { utm: { unknownKey: 'val' } as Record<string, string> }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', retryable: false })
 
-    // 3. createRedemptionLink() URL-encodes attemptId, sends regenerate flag, returns only redemptionUrl
+    // 3. createRedemptionLink() URL-encodes attemptId, sends regenerate flag, returns only url
     const link1 = await client.createRedemptionLink('att_01:x')
-    expect(link1).toEqual({ redemptionUrl: 'https://example.com/redeem#token=abc123' })
+    expect(link1).toEqual({ url: 'https://example.com/redeem#token=abc123' })
     expect(seen[3].url).toBe('/api/billing/checkout/att_01%3Ax/redemption-link')
     expect(seen[3].method).toBe('POST')
     expect(seen[3].credentials).toBe('same-origin')
@@ -249,7 +250,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     const events: Array<CustomerInfo | null> = []
     client.onCustomerInfoChanged((info) => {
       if (info) {
-        info.entitlements[0].isActive = false
+        Object.assign(info.entitlements[0], { isActive: false })
       }
       events.push(info)
     })
@@ -258,13 +259,13 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect(seen[5].method).toBe('GET')
     expect(seen[5].credentials).toBe('same-origin')
     expect(seen[5].headers.get('X-AppActor-CSRF')).toBe('1')
-    info.entitlements[0].isActive = false
-    expect(client.hasEntitlement('premium')).toBe(true)
+    Object.assign(info.entitlements[0], { isActive: false })
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(client.getCustomerInfoSnapshot()?.entitlements[0].isActive).toBe(true)
     expect(events).toHaveLength(1)
 
-    // 5. openCustomerPortal() with and without subscriptionId
-    const portal1 = await client.openCustomerPortal()
+    // 5. createPortalSession() with and without subscriptionId
+    const portal1 = await client.createPortalSession()
     expect(portal1).toEqual({ url: 'https://billing.stripe.com/p/session/test_123' })
     expect(seen[6].url).toBe('/api/billing/portal')
     expect(seen[6].method).toBe('POST')
@@ -272,8 +273,43 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect(seen[6].headers.get('X-AppActor-CSRF')).toBe('1')
     expect(JSON.parse(seen[6].body!)).toEqual({})
 
-    await client.openCustomerPortal({ subscriptionId: 'sub_1QabcXYZ123', locale: 'en-US' })
+    await client.createPortalSession({ subscriptionId: 'sub_1QabcXYZ123', locale: 'en-US' })
     expect(JSON.parse(seen[7].body!)).toEqual({ subscriptionId: 'sub_1QabcXYZ123', locale: 'en-US' })
+  })
+
+  test('backend recovery uses the BFF, redacts email errors and preserves the account snapshot', async () => {
+    const initialCustomerInfo = makeCustomerInfo()
+    const requests: Array<{ url: string; init?: RequestInit }> = []
+    const client = createAppActor({
+      publicKey: 'pk_recovery',
+      environment: 'sandbox',
+      session: 'backend',
+      basePath: '/merchant/billing',
+      initialCustomerInfo,
+      fetch: async (url, init) => {
+        requests.push({ url, init })
+        if (requests.length === 1) return jsonResponse({ accepted: true })
+        if (requests.length === 2) return jsonResponse({ accepted: false })
+        return jsonResponse({ code: 'AUTH_REQUIRED', message: 'Rejected buyer@example.com' }, 401)
+      },
+    })
+
+    await expect(client.requestRedemptionEmail('invalid')).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    expect(requests).toHaveLength(0)
+    expect(await client.requestRedemptionEmail('  Buyer@example.com  ')).toEqual({ accepted: true })
+    expect(requests).toHaveLength(1)
+    const [{ url, init }] = requests
+    expect(url).toBe('/merchant/billing/redemption-links/recover')
+    expect(init).toMatchObject({ method: 'POST', credentials: 'same-origin' })
+    expect(new Headers(init?.headers).get('X-AppActor-CSRF')).toBe('1')
+    expect(JSON.parse(String(init?.body))).toEqual({ email: 'Buyer@example.com' })
+
+    await expect(client.requestRedemptionEmail('Buyer@example.com')).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(client.requestRedemptionEmail('Buyer@example.com')).rejects.toMatchObject({
+      code: 'AUTH_REQUIRED',
+      message: 'Rejected [redacted]',
+    })
+    expect(client.getCustomerInfoSnapshot()).toEqual(initialCustomerInfo)
   })
 
   test('enforces session permission matrix, invalid inputs, and unsafe response URLs', async () => {
@@ -297,7 +333,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect('getCustomerInfoSnapshot' in guestClient).toBe(false)
     expect('onCustomerInfoChanged' in guestClient).toBe(false)
     expect('hasEntitlement' in guestClient).toBe(false)
-    expect('openCustomerPortal' in guestClient).toBe(false)
+    expect('createPortalSession' in guestClient).toBe(false)
 
     const unsafeUrlClient = createAppActor({
       publicKey: 'pk_sandbox_123',
@@ -327,11 +363,11 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
       code: 'VALIDATION_ERROR',
       retryable: false,
     })
-    await expect(unsafeUrlClient.openCustomerPortal({ subscriptionId: ' ' })).rejects.toMatchObject({
+    await expect(unsafeUrlClient.createPortalSession({ subscriptionId: ' ' })).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
       retryable: false,
     })
-    await expect(unsafeUrlClient.openCustomerPortal()).rejects.toMatchObject({
+    await expect(unsafeUrlClient.createPortalSession()).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
       retryable: false,
     })
@@ -423,14 +459,14 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     const res2 = await req2
     expect(res2).toEqual(newerInfo)
     expect(client.getCustomerInfoSnapshot()).toEqual(newerInfo)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(emitted).toEqual([newerInfo])
 
     resolvers[0](jsonResponse(olderInfo))
     const res1 = await req1
     expect(res1).toEqual(newerInfo)
     expect(client.getCustomerInfoSnapshot()).toEqual(newerInfo)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(emitted).toEqual([newerInfo])
   })
 
@@ -467,7 +503,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
 
     const emitted: Array<CustomerInfo | null> = []
     client.onCustomerInfoChanged((info) => emitted.push(info))
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     const reqOlder = client.getCustomerInfo()
     const reqAuthFail = client.getCustomerInfo()
@@ -488,14 +524,14 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     )
     await expect(reqAuthFail).rejects.toMatchObject({ code: 'AUTH_REQUIRED', retryable: false })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(emitted).toEqual([null])
 
     // Older overlapping 200 OK must NOT restore stale customerInfo
     resolvers[0](jsonResponse(makeCustomerInfo({ fetchedAt: '2026-12-27T21:14:00.000Z' })))
     await expect(reqOlder).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(emitted).toEqual([null])
 
     // Newer overlapping 200 OK (seq > clearSeq) commits normally and notifies listeners
@@ -503,7 +539,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     resolvers[2](jsonResponse(fresh))
     expect(await reqNewer).toEqual(fresh)
     expect(client.getCustomerInfoSnapshot()).toEqual(fresh)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(emitted).toEqual([null, fresh])
   })
 
@@ -532,20 +568,20 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
 
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'SERVER_ERROR' })
     expect(client.getCustomerInfoSnapshot()).toEqual(initial)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     mode = '429'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'RATE_LIMITED' })
     expect(client.getCustomerInfoSnapshot()).toEqual(initial)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     mode = 'abort'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'ABORTED' })
     expect(client.getCustomerInfoSnapshot()).toEqual(initial)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
   })
 
-  test('getCustomerInfo(), openCustomerPortal(), and account checkout() clear cache only on HTTP 401 AUTH_REQUIRED (not 403 AUTH_REQUIRED, 403, 503, or guest checkout)', async () => {
+  test('getCustomerInfo(), createPortalSession(), and account checkout() clear cache only on HTTP 401 AUTH_REQUIRED (not 403 AUTH_REQUIRED, 403, 503, or guest checkout)', async () => {
     const initial = makeCustomerInfo()
     let status = 403
     let body: Record<string, unknown> = {
@@ -566,17 +602,17 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     client.onCustomerInfoChanged((info) => emitted.push(info))
 
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(client.createPortalSession()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(client.getCustomerInfoSnapshot()).toEqual(initial)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(emitted).toHaveLength(0)
 
     body = { code: 'FORBIDDEN', message: 'Forbidden', requestId: 'req_403' }
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    await expect(client.createPortalSession()).rejects.toMatchObject({ code: 'FORBIDDEN' })
     status = 503
     body = { message: 'Unavailable', requestId: 'req_503' }
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'SERVER_ERROR' })
+    await expect(client.createPortalSession()).rejects.toMatchObject({ code: 'SERVER_ERROR' })
     status = 401
     body = { code: 'AUTH_REQUIRED', message: 'Session expired.', retryable: false, requestId: 'req_401' }
     await expect(client.checkout(SAMPLE_PKG, { mode: 'guest' })).rejects.toMatchObject({
@@ -585,9 +621,9 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect(client.getCustomerInfoSnapshot()).toEqual(initial)
     expect(emitted).toHaveLength(0)
 
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(client.createPortalSession()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(emitted).toEqual([null])
 
     const client2 = createAppActor({
@@ -630,6 +666,7 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
 
       const result = await client.resumeCheckout('att_01J9ZK50', {
         onUpdate(attempt) {
+          // @ts-expect-error simulate mutation of a readonly attempt by a JavaScript listener
           attempt.offeringKey = 'mutated_by_listener'
           updates.push(attempt)
         },
@@ -641,7 +678,7 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
           : ['/api/billing/checkout/att_01J9ZK50'],
       )
       if (status === 'claimed') {
-        expect(client.hasEntitlement('premium')).toBe(true)
+        expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       }
       expect(result.status).toBe(status)
       expect(result.offeringKey).toBe('example_web_sandbox')
@@ -945,7 +982,7 @@ describe('canonical error passthrough', () => {
           requestId: 'req_ambig',
           details: { subscriptionIds: ['sub_1QabcXYZ123', 'sub_1QdefUVW456'] },
         },
-        invoke: (c) => c.openCustomerPortal(),
+        invoke: (c) => c.createPortalSession(),
         expected: {
           code: 'AMBIGUOUS_SUBSCRIPTION',
           retryable: false,

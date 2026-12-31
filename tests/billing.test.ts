@@ -8,6 +8,7 @@ import {
 import {
   AppActorError,
   createAppActor,
+  hasActiveEntitlement,
   isAppActorError,
   type BackendAppActorClient,
   type CustomerInfo,
@@ -274,7 +275,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     }
   })
 
-  test('executes checkout -> resume -> getCustomerInfo -> openCustomerPortal with same-origin defaults and request-bound signing', async () => {
+  test('executes checkout -> resume -> getCustomerInfo -> createPortalSession with same-origin defaults and request-bound signing', async () => {
     const kp = makeEd25519KeyPair()
     const token = makeJwt({ iss: 'https://issuer.test', sub: 'user_1', exp: 9999999999 })
     const restoreLocation = installFakeLocation('https://app.localhost:19418', '/pricing')
@@ -392,16 +393,16 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       expect(attempt.status).toBe('claimed')
       expect(seen[1].url).toBe(`${API_BASE}/v1/billing/me/checkout/sessions/att_direct_1?environment=sandbox`)
       expect(seen[2].url).toBe(`${API_BASE}/v1/billing/me/entitlements?environment=sandbox`)
-      expect(client.hasEntitlement('premium')).toBe(true)
+      expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       expect(events).toHaveLength(1)
 
       const info = await client.getCustomerInfo()
       expect(seen[3].url).toBe(`${API_BASE}/v1/billing/me/entitlements?environment=sandbox`)
       expect(info.accessStatus).toBe('active')
-      expect(client.hasEntitlement('premium')).toBe(true)
+      expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       expect(events).toHaveLength(1)
 
-      const portal = await client.openCustomerPortal({ subscriptionId: 'sub_123' })
+      const portal = await client.createPortalSession({ subscriptionId: 'sub_123' })
       expect(portal).toEqual({ url: 'https://billing.stripe.com/p/session/direct_1' })
       expect(seen[4].body).toEqual({
         environment: 'sandbox',
@@ -476,10 +477,10 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     // 1. Concurrent calls share a single token fetch
     await Promise.all([
       client.getCustomerInfo(),
-      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+      client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
     ])
     expect(getTokenCalls).toBe(1)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(listenerEvents).toHaveLength(1)
 
     // 2. Unsigned 401 triggers 1 refresh retry with jwtA2 (same sub), succeeds without SIGNATURE_INVALID or clearing snapshot
@@ -551,7 +552,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     const events: unknown[] = []
     client.onCustomerInfoChanged((info) => events.push(info))
     await expect(
-      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+      client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
     ).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(calls).toBe(1)
     expect(client.getCustomerInfoSnapshot()).toEqual(makeCustomerInfo())
@@ -603,7 +604,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
 
     // Seed snapshot with premium: true
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // Caller abort preserves snapshot
@@ -614,27 +615,27 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       code: 'ABORTED',
     })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // AbortError thrown by getToken() also preserves snapshot
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'ABORTED' })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // Transient NETWORK_ERROR preserves snapshot
     mode = 'network_throw'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // Auth failure in getToken() clears snapshot and notifies listeners with null
     mode = 'auth_throw'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(events.at(-1)).toBeNull()
   })
 
@@ -666,7 +667,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     client.onCustomerInfoChanged((info) => events.push(info))
 
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     tokenFailure = new TypeError('Failed to fetch')
@@ -675,7 +676,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       retryable: true,
     })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     tokenFailure = Object.assign(new Error('Network unavailable'), {
@@ -686,7 +687,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       retryable: true,
     })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
   })
 
@@ -731,7 +732,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     client.onCustomerInfoChanged((info) => events.push(info))
 
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     return401 = true
@@ -747,7 +748,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       })
       expect(fetchCalls).toBe(fetchCallsBefore + 1)
       expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-      expect(client.hasEntitlement('premium')).toBe(true)
+      expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       expect(events).toHaveLength(1)
     }
   })
@@ -795,7 +796,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         utm: { source: 'google', medium: 'cpc' },
       })
 
-      await client.openCustomerPortal({ locale: 'tr-TR' })
+      await client.createPortalSession({ locale: 'tr-TR' })
       expect(seenBodies[1]).toMatchObject({
         locale: 'tr-TR',
       })
@@ -806,7 +807,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       expect('locale' in seenBodies[2]).toBe(false)
       expect('utm' in seenBodies[2]).toBe(false)
 
-      await client.openCustomerPortal()
+      await client.createPortalSession()
       expect('locale' in seenBodies[3]).toBe(false)
 
       // Preserves IDENTITY_AUTH_DISABLED and ANONYMOUS_IDENTITY_NOT_ALLOWED cleanly
@@ -847,7 +848,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       getToken: () => 'tok_1',
     })
     await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(client.createPortalSession()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   })
 })
 
@@ -924,7 +925,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       expect('getCustomerInfoSnapshot' in client).toBe(false)
       expect('onCustomerInfoChanged' in client).toBe(false)
       expect('hasEntitlement' in client).toBe(false)
-      expect('openCustomerPortal' in client).toBe(false)
+      expect('createPortalSession' in client).toBe(false)
       expect(storage.map.size).toBe(0)
 
       const checkout = await client.checkout(SAMPLE_PKG, {
@@ -954,7 +955,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       expect(seen[1].headers.get('Authorization')).toBe(`Bearer ${guestSecret}`)
 
       const link = await client.createRedemptionLink('att_guest_1', { regenerate: true })
-      expect(link).toEqual({ redemptionUrl: 'https://app.localhost:19418/redeem#token=abc123' })
+      expect(link).toEqual({ url: 'https://app.localhost:19418/redeem#token=abc123' })
       expect(seen[2].body).toEqual({
         environment: 'sandbox',
         attemptId: 'att_guest_1',
@@ -1254,15 +1255,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         expect(JSON.stringify(appErr.toJSON())).not.toContain(secretEmail)
         expect(JSON.stringify(appErr.toJSON())).not.toContain(secretEmail.toLowerCase())
       }
-
-      // Backend client does not expose guest recovery method
-      const backendClient = createAppActor({
-        publicKey: PK,
-        environment: 'sandbox',
-        session: 'backend',
-      })
-      expect(backendClient.session).toBe('backend')
-      expect('requestRedemptionEmail' in backendClient).toBe(false)
     } finally {
       storage.restore()
       restoreBrowser()
@@ -1846,7 +1838,7 @@ describe('request-bound Ed25519 response signing verification', () => {
 
     // Establish session for user A
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     // Switch to user B before probe 1 of resumeCheckout()
     currentToken = jwtB
@@ -1898,7 +1890,7 @@ describe('request-bound Ed25519 response signing verification', () => {
     currentToken = jwtB
     const [info, portal] = await Promise.all([
       client.getCustomerInfo(),
-      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+      client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
     ])
     expect(getTokenCalls).toBe(2)
     expect(seenBRequests).toBe(2)

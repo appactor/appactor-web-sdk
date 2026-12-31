@@ -43,7 +43,7 @@ export function readUtmParams(search?: string): WebUtmParams | undefined {
     return undefined
   }
   const params = new URLSearchParams(query)
-  const out: WebUtmParams = {}
+  const out: Partial<Record<keyof WebUtmParams, string>> = {}
   let found = false
   for (const key of UTM_KEYS) {
     for (const candidate of params.getAll(`utm_${key}`)) {

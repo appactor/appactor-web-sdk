@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import { DEFAULT_TIMEOUT_MS, isLoopbackHost, validateConfig } from '../src/config.js'
-import { AppActorError, createAppActor, isAppActorError } from '../src/index.js'
+import { AppActorError, createAppActor, hasActiveEntitlement, isAppActorError } from '../src/index.js'
 import type { CheckoutAttempt, CustomerInfo, WebPackage } from '../src/types.js'
 
 const SAMPLE_PKG: WebPackage = {
@@ -256,7 +256,7 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
     const attempt = await client.resumeCheckout('att_claimed')
     expect(attempt.status).toBe('claimed')
     expect(seen).toEqual(['/api/billing/checkout/att_claimed', '/api/billing/entitlements'])
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toEqual([info])
 
     // Refresh failure is swallowed cleanly
@@ -508,7 +508,7 @@ describe('URL, loopback, basePath, and email hardening', () => {
         jsonResponse({ redemptionUrl: 'HTTPS://EXAMPLE.COM/redeem#token=abc123' })) as unknown as typeof fetch,
     })
     expect(await redeemClient.createRedemptionLink('att_1')).toEqual({
-      redemptionUrl: 'https://example.com/redeem#token=abc123',
+      url: 'https://example.com/redeem#token=abc123',
     })
   })
 

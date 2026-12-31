@@ -2,18 +2,16 @@ import { isLoopbackHost } from '../config.js'
 import { AppActorError, isAppActorError } from '../errors.js'
 import { createAbortedError } from './error-utils.js'
 import type {
-  AccessStatus,
   AppActorEnvironment,
   BackendCheckoutOptions,
+  BrowserCheckoutOptions,
   CheckoutAttempt,
   CheckoutAttemptStatus,
   CheckoutOptions,
   CustomerEntitlement,
   CustomerInfo,
   CustomerSubscription,
-  DirectCheckoutOptions,
   DirectPortalOptions,
-  GuestCheckoutOptions,
   GuestRedemptionLinkOptions,
   PortalOptions,
   RedemptionLinkOptions,
@@ -35,7 +33,7 @@ const INVALID_ATTEMPT_ID_RE = /[/\\?%#\s\x00-\x1f\x7f]/
 const EXPLICIT_HTTP_SCHEME_RE = /^https?:\/\/[^/?#\s\\]/i
 const AUTHORITY_USERINFO_RE = /^https?:\/\/[^/?#]*@/i
 
-type AnyCheckoutOptions = Partial<BackendCheckoutOptions & DirectCheckoutOptions & GuestCheckoutOptions>
+type AnyCheckoutOptions = BackendCheckoutOptions & BrowserCheckoutOptions
 type AnyRedemptionLinkOptions = Partial<GuestRedemptionLinkOptions>
 type AnyPortalOptions = Partial<DirectPortalOptions>
 
@@ -49,7 +47,6 @@ const VALID_ATTEMPT_STATUSES = new Set<string>([
   'failed',
   'expired',
 ])
-const VALID_ACCESS_STATUSES = new Set<string>(['active', 'inactive', 'unknown'])
 const IDEMPOTENCY_KEY_RE = /^[\x20-\x7e]{1,200}$/
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -72,7 +69,7 @@ function assertSessionAllowed(
 ): void {
   if (!allowed.includes(core.config.session)) {
     const hint =
-      method === 'openCustomerPortal()' && core.config.session === 'guest'
+      method === 'createPortalSession()' && core.config.session === 'guest'
         ? ' Use portalUrl from resumeCheckout() instead.'
         : ''
     throw validationError(`${method} is not available in session: '${core.config.session}'.${hint}`)
@@ -289,7 +286,7 @@ function normalizeUtmParams(raw: unknown): WebUtmParams | undefined {
   if (!isPlainObject(raw)) {
     throw validationError('utm must be an object containing optional source, medium, campaign, content, and term strings.')
   }
-  const out: WebUtmParams = {}
+  const out: Partial<Record<keyof WebUtmParams, string>> = {}
   let found = false
   for (const [key, value] of Object.entries(raw)) {
     if (!VALID_UTM_KEYS.has(key)) {
@@ -575,6 +572,10 @@ function parseCheckoutAttempt(
   }
 }
 
+function isCustomerStore(value: unknown): value is CustomerEntitlement['store'] {
+  return value === 'stripe' || value === 'apple' || value === 'google' || value === 'promotional'
+}
+
 function parseEntitlement(raw: unknown, requestId: string | null): CustomerEntitlement {
   if (!isPlainObject(raw)) {
     throw validationError('Invalid entitlement entry in response.', requestId)
@@ -584,7 +585,7 @@ function parseEntitlement(raw: unknown, requestId: string | null): CustomerEntit
     typeof key !== 'string' || key.length === 0 ||
     typeof isActive !== 'boolean' ||
     typeof status !== 'string' ||
-    typeof store !== 'string' ||
+    !isCustomerStore(store) ||
     (productId !== null && typeof productId !== 'string') ||
     (expiresAt !== null && typeof expiresAt !== 'string') ||
     typeof willRenew !== 'boolean'
@@ -602,7 +603,7 @@ function parseSubscription(raw: unknown, requestId: string | null): CustomerSubs
   if (
     (subscriptionId !== null && typeof subscriptionId !== 'string') ||
     (stripeCustomerId !== null && typeof stripeCustomerId !== 'string') ||
-    typeof store !== 'string' ||
+    !isCustomerStore(store) ||
     typeof canManage !== 'boolean' ||
     (expiresAt !== null && typeof expiresAt !== 'string') ||
     typeof willRenew !== 'boolean'
@@ -629,7 +630,7 @@ export function parseCustomerInfo(
       requestId,
     })
   }
-  if (typeof accessStatus !== 'string' || !VALID_ACCESS_STATUSES.has(accessStatus)) {
+  if (accessStatus !== 'active' && accessStatus !== 'inactive') {
     throw validationError('Invalid accessStatus in entitlements response.', requestId)
   }
   if (!Array.isArray(entitlements) || !Array.isArray(subscriptions)) {
@@ -637,7 +638,7 @@ export function parseCustomerInfo(
   }
   return {
     environment: expectedEnv,
-    accessStatus: accessStatus as AccessStatus,
+    accessStatus,
     fetchedAt: requireNonEmptyString(fetchedAt, 'fetchedAt', requestId),
     entitlements: entitlements.map((entry) => parseEntitlement(entry, requestId)),
     subscriptions: subscriptions.map((entry) => parseSubscription(entry, requestId)),
@@ -648,7 +649,7 @@ export async function startCheckout(
   core: ClientCore,
   pkg: WebPackage,
   opts?: CheckoutOptions,
-): Promise<{ attemptId: string; url: string }> {
+): Promise<{ readonly attemptId: string; readonly url: string }> {
   const rawOpts = opts as AnyCheckoutOptions | undefined
   core.assertActive(rawOpts?.signal)
   assertSessionAllowed(core, 'checkout()', ['backend', 'direct', 'guest'])
@@ -866,7 +867,7 @@ export async function requestRedemptionLink(
   core: ClientCore,
   attemptId: string,
   opts?: RedemptionLinkOptions,
-): Promise<{ redemptionUrl: string }> {
+): Promise<{ readonly url: string }> {
   const rawOpts = opts as AnyRedemptionLinkOptions | undefined
   core.assertActive(rawOpts?.signal)
   assertSessionAllowed(core, 'createRedemptionLink()', ['backend', 'guest'])
@@ -890,7 +891,7 @@ export async function requestRedemptionLink(
       throw validationError('Invalid redemption link response.', res.requestId)
     }
     return {
-      redemptionUrl: requireValidUrl(res.data.redemptionUrl, 'redemptionUrl', res.requestId, core.config.environment),
+      url: requireValidUrl(res.data.redemptionUrl, 'redemptionUrl', res.requestId, core.config.environment),
     }
   }
 
@@ -911,7 +912,7 @@ export async function requestRedemptionLink(
     throw validationError('Invalid redemption link response.', res.requestId)
   }
   return {
-    redemptionUrl: requireValidUrl(res.data.redemptionUrl, 'redemptionUrl', res.requestId, core.config.environment),
+    url: requireValidUrl(res.data.redemptionUrl, 'redemptionUrl', res.requestId, core.config.environment),
   }
 }
 
@@ -919,27 +920,34 @@ export async function requestGuestRedemptionEmail(
   core: ClientCore,
   email: string,
   opts?: RequestOptions,
-): Promise<{ accepted: true }> {
+): Promise<{ readonly accepted: true }> {
   core.assertActive(opts?.signal)
-  assertSessionAllowed(core, 'requestRedemptionEmail()', ['guest'])
+  assertSessionAllowed(core, 'requestRedemptionEmail()', ['backend', 'guest'])
   const trimmedEmail = validateEmail(email)
+  const requestEpoch = core.getEpoch()
 
   let res
   try {
-    res = await core.billing.request({
-      path: '/v1/billing/guest/redemption-links/recover',
-      method: 'POST',
-      anonymous: true,
-      body: {
-        environment: core.config.environment,
-        email: trimmedEmail,
-      },
-      signal: opts?.signal,
-    })
+    res = core.config.session === 'backend'
+      ? await core.http.requestJson<unknown>({
+          url: `${core.config.basePath}/redemption-links/recover`,
+          method: 'POST',
+          credentials: 'same-origin',
+          csrf: true,
+          body: { email: trimmedEmail },
+          signal: opts?.signal,
+        })
+      : await core.billing.request({
+          path: '/v1/billing/guest/redemption-links/recover',
+          method: 'POST',
+          anonymous: true,
+          body: { environment: core.config.environment, email: trimmedEmail },
+          signal: opts?.signal,
+        })
   } catch (err) {
     throw redactEmailFromError(err, trimmedEmail)
   }
-  assertStillActive(core, res.epoch, opts?.signal, res.requestId)
+  assertStillActive(core, requestEpoch, opts?.signal, res.requestId)
   if (!isPlainObject(res.data) || res.data.accepted !== true) {
     throw validationError('Invalid redemption email recovery response.', res.requestId)
   }
@@ -1007,10 +1015,10 @@ export async function fetchCustomerInfo(
 export async function requestCustomerPortal(
   core: ClientCore,
   opts?: PortalOptions,
-): Promise<{ url: string }> {
+): Promise<{ readonly url: string }> {
   const rawOpts = opts as AnyPortalOptions | undefined
   core.assertActive(rawOpts?.signal)
-  assertSessionAllowed(core, 'openCustomerPortal()', ['backend', 'direct'])
+  assertSessionAllowed(core, 'createPortalSession()', ['backend', 'direct'])
   const requestEpoch = core.getEpoch()
   const subscriptionId =
     rawOpts?.subscriptionId !== undefined

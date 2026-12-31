@@ -5,7 +5,7 @@ import {
   normalizeErrorResponse,
   normalizeThrownError,
 } from '../src/internal/error-utils.js'
-import { createAppActor, readUtmParams } from '../src/index.js'
+import { createAppActor, hasActiveEntitlement, readUtmParams } from '../src/index.js'
 import { createClientCore } from '../src/internal/core.js'
 import { createHttpTransport } from '../src/internal/http.js'
 import type { AppActorErrorShape, CustomerInfo } from '../src/types.js'
@@ -183,14 +183,14 @@ describe('multi-instance isolation', () => {
     clientA.onCustomerInfoChanged((info) => callsA.push(info))
     clientB.onCustomerInfoChanged((info) => callsB.push(info))
 
-    expect(clientA.hasEntitlement('premium')).toBe(true)
-    expect(clientB.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(clientA.getCustomerInfoSnapshot(), 'premium')).toBe(true)
+    expect(hasActiveEntitlement(clientB.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(clientA.getCustomerInfoSnapshot()?.environment).toBe('production')
     expect(clientB.getCustomerInfoSnapshot()?.environment).toBe('sandbox')
 
     clientA.destroy()
     await expect(clientA.getOfferings()).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
-    expect(clientB.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(clientB.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(clientB.getCustomerInfoSnapshot()?.environment).toBe('sandbox')
     expect(callsA).toHaveLength(0)
     expect(callsB).toHaveLength(0)
@@ -457,8 +457,8 @@ describe('readUtmParams()', () => {
   })
 })
 
-describe('snapshot, listener, and hasEntitlement', () => {
-  test('emits on change, suppresses duplicates, supports unsubscribe, and handles unknown accessStatus', () => {
+describe('snapshot and listener', () => {
+  test('emits on change, suppresses duplicates, and supports unsubscribe', () => {
     const core = createClientCore(
       validateConfig({
         publicKey: 'pk_sandbox_123',
@@ -477,34 +477,13 @@ describe('snapshot, listener, and hasEntitlement', () => {
     expect(core.commitCustomerInfo(makeCustomerInfo({ accessStatus: 'active' }), 0, core.nextCustomerInfoSeq())).toBe(true)
     expect(received).toHaveLength(1)
 
-    const unknown = makeCustomerInfo({ accessStatus: 'unknown', fetchedAt: '2026-12-27T21:16:00.000Z' })
-    expect(core.commitCustomerInfo(unknown, 0, core.nextCustomerInfoSeq())).toBe(true)
-    expect(received).toHaveLength(2)
+    const inactive = makeCustomerInfo({ accessStatus: 'inactive', entitlements: [] })
+    expect(core.commitCustomerInfo(inactive, 0, core.nextCustomerInfoSeq())).toBe(true)
+    expect(received).toEqual([active, inactive])
 
     unsubscribe()
-    const inactive = makeCustomerInfo({ accessStatus: 'inactive', fetchedAt: '2026-12-27T21:17:00.000Z', entitlements: [] })
-    expect(core.commitCustomerInfo(inactive, 0, core.nextCustomerInfoSeq())).toBe(true)
+    expect(core.commitCustomerInfo(active, 0, core.nextCustomerInfoSeq())).toBe(true)
     expect(received).toHaveLength(2)
-
-    const client = createAppActor({
-      publicKey: 'pk_sandbox_123',
-      environment: 'sandbox',
-      session: 'backend',
-      initialCustomerInfo: active,
-    })
-    expect(client.hasEntitlement('premium')).toBe(true)
-    expect(client.hasEntitlement('pro')).toBe(false)
-    expect(client.hasEntitlement('premium', null)).toBe(false)
-    expect(client.hasEntitlement('premium', unknown)).toBe(false)
-    expect(client.hasEntitlement('premium', inactive)).toBe(false)
-    expect(
-      client.hasEntitlement(
-        'premium',
-        makeCustomerInfo({
-          entitlements: [{ ...active.entitlements[0], isActive: false }],
-        }),
-      ),
-    ).toBe(false)
   })
 
   test('clones CustomerInfo on seed, commit, snapshot, and listener delivery', () => {
@@ -522,19 +501,21 @@ describe('snapshot, listener, and hasEntitlement', () => {
       initialCustomerInfo: sharedSeed,
     })
 
-    sharedSeed.entitlements[0].isActive = false
-    sharedSeed.subscriptions[0].canManage = false
+    Object.assign(sharedSeed.entitlements[0], { isActive: false })
+    Object.assign(sharedSeed.subscriptions[0], { canManage: false })
+    // @ts-expect-error simulate mutation by a JavaScript caller
     sharedSeed.entitlements.push({ ...sharedSeed.entitlements[0], key: 'mutated' })
 
     const snapA = clientA.getCustomerInfoSnapshot()!
-    snapA.entitlements[0].isActive = false
-    snapA.subscriptions[0].canManage = false
+    Object.assign(snapA.entitlements[0], { isActive: false })
+    Object.assign(snapA.subscriptions[0], { canManage: false })
+    // @ts-expect-error snapshots expose readonly arrays
     snapA.entitlements.push({ ...snapA.entitlements[0], key: 'extra' })
 
-    expect(clientA.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(clientA.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(clientA.getCustomerInfoSnapshot()!.entitlements).toHaveLength(1)
     expect(clientA.getCustomerInfoSnapshot()!.subscriptions[0].canManage).toBe(true)
-    expect(clientB.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(clientB.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(clientB.getCustomerInfoSnapshot()!.entitlements).toHaveLength(1)
 
     const core = createClientCore(
@@ -547,8 +528,8 @@ describe('snapshot, listener, and hasEntitlement', () => {
     const listenerSnapshots: Array<CustomerInfo | null> = []
     core.onCustomerInfoChanged((info) => {
       if (info) {
-        info.entitlements[0].isActive = false
-        info.subscriptions[0].canManage = false
+        Object.assign(info.entitlements[0], { isActive: false })
+        Object.assign(info.subscriptions[0], { canManage: false })
       }
       listenerSnapshots.push(info)
     })
@@ -558,8 +539,8 @@ describe('snapshot, listener, and hasEntitlement', () => {
 
     const committed = makeCustomerInfo()
     expect(core.commitCustomerInfo(committed, 0, core.nextCustomerInfoSeq())).toBe(true)
-    committed.entitlements[0].isActive = false
-    committed.subscriptions[0].canManage = false
+    Object.assign(committed.entitlements[0], { isActive: false })
+    Object.assign(committed.subscriptions[0], { canManage: false })
 
     expect(core.getCustomerInfoSnapshot()!.entitlements[0].isActive).toBe(true)
     expect(core.getCustomerInfoSnapshot()!.subscriptions[0].canManage).toBe(true)

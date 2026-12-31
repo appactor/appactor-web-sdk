@@ -44,25 +44,6 @@ function normalizePackageMetadata(raw: {
   return { productType, trialPeriodDays, allowPromotionCodes }
 }
 
-function normalizeOfferingDefaults(offering: WebOffering): WebOffering {
-  return {
-    ...offering,
-    packages: offering.packages.map((pkg) => ({
-      ...pkg,
-      entitlementKeys: [...pkg.entitlementKeys],
-      ...normalizePackageMetadata(pkg),
-    })),
-  }
-}
-
-export function normalizeInitialOfferings(seed: WebOfferingsResult): WebOfferingsResult {
-  return {
-    environment: seed.environment,
-    currentOffering: seed.currentOffering === null ? null : normalizeOfferingDefaults(seed.currentOffering),
-    offerings: seed.offerings.map(normalizeOfferingDefaults),
-  }
-}
-
 function parsePackage(raw: unknown, requestId: string | null): WebPackage {
   if (!isPlainObject(raw)) {
     throw invalidCatalogError(requestId, 'Invalid package entry in catalog response.')

@@ -38,7 +38,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 ## 2. Initialize `@appactor/web`
 
 ```ts
-import { createAppActor, isAppActorError } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, isAppActorError } from '@appactor/web'
 
 // Example with Clerk JS (`clerk`) or React (`const { getToken } = useAuth()`)
 const appactor = createAppActor({
@@ -52,7 +52,7 @@ const appactor = createAppActor({
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
   // info is CustomerInfo | null (null when cleared on sign-out or account switch)
-  console.log('premium:', appactor.hasEntitlement('premium', info))
+  console.log('premium:', hasActiveEntitlement(info, 'premium'))
 })
 ```
 
@@ -107,8 +107,8 @@ async function handleCheckoutReturn() {
       // ignore blocked storage
     }
     const info = await appactor.getCustomerInfo()
-    if (appactor.hasEntitlement('premium', info)) {
-      const { url: portalUrl } = await appactor.openCustomerPortal({
+    if (hasActiveEntitlement(info, 'premium')) {
+      const { url: portalUrl } = await appactor.createPortalSession({
         returnUrl: `${window.location.origin}/account`,
       })
       console.log(portalUrl)

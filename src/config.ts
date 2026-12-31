@@ -7,6 +7,7 @@ import type {
   AppActorEnvironment,
   AppActorSessionMode,
   CustomerInfo,
+  DirectAppActorConfig,
   WebOfferingsResult,
 } from './types.js'
 
@@ -34,7 +35,7 @@ export interface NormalizedConfig {
   readonly apiBaseUrl: string
   readonly timeoutMs: number
   readonly customFetch?: (input: string, init?: RequestInit) => Promise<Response>
-  readonly getToken?: (context: { forceRefresh: boolean }) => Promise<string | null> | string | null
+  readonly getToken?: DirectAppActorConfig['getToken']
   readonly initialOfferings: WebOfferingsResult | null
   readonly initialCustomerInfo: CustomerInfo | null
   readonly signingKeys?: Readonly<Record<string, string>>
@@ -199,15 +200,10 @@ export function validateConfig(
     throw configError('VALIDATION_ERROR', 'fetch must be a function when provided.')
   }
 
-  const getToken = session === 'direct' ? (config as { getToken?: unknown }).getToken : undefined
+  const getToken = config.session === 'direct' ? config.getToken : undefined
   if (session === 'direct' && typeof getToken !== 'function') {
     throw configError('VALIDATION_ERROR', "getToken callback is required when session is 'direct'.")
   }
-  const typedGetToken =
-    typeof getToken === 'function'
-      ? (getToken as (context: { forceRefresh: boolean }) => Promise<string | null> | string | null)
-      : undefined
-
   const basePath = session === 'backend' ? (config as { basePath?: string }).basePath : undefined
 
   const rawOfferings = config.initialOfferings ?? null
@@ -234,7 +230,7 @@ export function validateConfig(
     apiBaseUrl: normalizeApiBaseUrl(config.apiBaseUrl),
     timeoutMs: normalizeTimeoutMs(config.timeoutMs),
     ...(config.fetch !== undefined ? { customFetch: config.fetch } : {}),
-    ...(typedGetToken !== undefined ? { getToken: typedGetToken } : {}),
+    ...(getToken !== undefined ? { getToken } : {}),
     ...(signingKeys !== undefined ? { signingKeys } : {}),
     ...(signingPublicKey !== undefined ? { signingPublicKey } : {}),
     ...(signingRootPublicKey !== undefined ? { signingRootPublicKey } : {}),

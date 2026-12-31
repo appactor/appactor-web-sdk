@@ -39,7 +39,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 ## 2. Initialize `@appactor/web`
 
 ```ts
-import { createAppActor, isAppActorError, readUtmParams } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, isAppActorError, readUtmParams } from '@appactor/web'
 
 const appactor = createAppActor({
   publicKey: 'pk_sandbox_...', // or pk_live_...
@@ -53,7 +53,7 @@ const appactor = createAppActor({
 })
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  console.log('premium:', appactor.hasEntitlement('premium', info))
+  console.log('premium:', hasActiveEntitlement(info, 'premium'))
 })
 
 // 1. Bind checkout initiation to an explicit user action (e.g., buy button click).
@@ -100,8 +100,8 @@ async function handleCheckoutReturn() {
       // ignore blocked storage
     }
     const info = await appactor.getCustomerInfo()
-    if (appactor.hasEntitlement('premium', info)) {
-      const { url: portalUrl } = await appactor.openCustomerPortal({
+    if (hasActiveEntitlement(info, 'premium')) {
+      const { url: portalUrl } = await appactor.createPortalSession({
         returnUrl: `${window.location.origin}/account`,
       })
       console.log(portalUrl)
