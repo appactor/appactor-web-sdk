@@ -1,8 +1,18 @@
 import { AppActorError, isAppActorError } from '../errors.js'
 import type { AppActorErrorCode } from '../types.js'
+import { createAbortedError, isAbortError, isPlainObject } from './shared.js'
 
 const DEFAULT_RETRYABLE: Record<AppActorErrorCode, boolean> = {
+  INVALID_API_KEY: false,
+  INVALID_IDENTITY_TOKEN: false,
+  INVALID_GUEST_SECRET: false,
   AUTH_REQUIRED: false,
+  FORBIDDEN: false,
+  NOT_FOUND: false,
+  CONFLICT: false,
+  RATE_LIMITED: true,
+  SERVER_ERROR: true,
+  NETWORK_ERROR: true,
   IDENTITY_AUTH_DISABLED: false,
   GUEST_CHECKOUT_DISABLED: false,
   GUEST_RECOVERY_DISABLED: false,
@@ -14,19 +24,13 @@ const DEFAULT_RETRYABLE: Record<AppActorErrorCode, boolean> = {
   INVALID_ENVIRONMENT: false,
   LINK_EXPIRED: false,
   PAYMENT_NOT_CONFIRMED: true,
-  RATE_LIMITED: true,
   SIGNATURE_INVALID: false,
-  NETWORK_ERROR: true,
   ABORTED: false,
   MISSING_WEB_OFFERING: false,
   VALIDATION_ERROR: false,
 }
 
 const KNOWN_ERROR_CODES = new Set<string>(Object.keys(DEFAULT_RETRYABLE))
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function isErrorCode(value: unknown): value is AppActorErrorCode {
   return typeof value === 'string' && KNOWN_ERROR_CODES.has(value)
@@ -39,23 +43,6 @@ function nonEmptyString(value: unknown): string | undefined {
 const NUMERIC_RETRY_AFTER_RE = /^-?\d+(?:\.\d+)?$/
 const HTTP_DATE_SHAPE_RE =
   /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:\d{2}| \d) \d{2}:\d{2}:\d{2} \d{4})$/i
-
-export function createAbortedError(
-  requestId = 'client_aborted',
-  message = 'Request was aborted.',
-): AppActorError {
-  return new AppActorError({
-    code: 'ABORTED',
-    message,
-    retryable: false,
-    requestId,
-  })
-}
-
-export function isAbortError(err: unknown): boolean {
-  if (typeof err !== 'object' || err === null) return false
-  return (err as { name?: unknown }).name === 'AbortError'
-}
 
 export function parseErrorDetails(raw: unknown): Record<string, unknown> | undefined {
   if (raw === undefined || raw === null) return undefined
@@ -104,36 +91,46 @@ export function parseRetryAfterSeconds(value: unknown): number | undefined {
   return undefined
 }
 
+export function extractRequestId(headers?: Headers | null, body?: unknown): string | null {
+  const bodyId = isPlainObject(body) ? nonEmptyString(body.requestId) : undefined
+  return bodyId ?? nonEmptyString(headers?.get('x-request-id')) ?? null
+}
+
+export function errorSource(body: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(body)) return undefined
+  return isPlainObject(body.error) ? body.error : body
+}
+
 function fallbackCodeForStatus(status: number): AppActorErrorCode {
   if (status === 401) return 'AUTH_REQUIRED'
+  if (status === 403) return 'FORBIDDEN'
+  if (status === 404) return 'NOT_FOUND'
   if (status === 408) return 'NETWORK_ERROR'
+  if (status === 409) return 'CONFLICT'
   if (status === 429) return 'RATE_LIMITED'
-  if (status >= 500) return 'NETWORK_ERROR'
+  if (status >= 500) return 'SERVER_ERROR'
   return 'VALIDATION_ERROR'
+}
+
+function mapErrorCode(status: number, code: string | undefined): AppActorErrorCode {
+  // authPublicKey() reports bad pk_ credentials as AUTH_ERROR.
+  if (status === 401 && code === 'AUTH_ERROR') return 'INVALID_API_KEY'
+  if (code === 'REQUEST_TIMEOUT') return 'NETWORK_ERROR'
+  return isErrorCode(code) ? code : fallbackCodeForStatus(status)
 }
 
 export function normalizeErrorResponse(
   status: number,
   body: unknown,
   headers?: Headers | null,
-  fallbackRequestId = 'unknown',
+  requestId = extractRequestId(headers, body),
 ): AppActorError {
   const envelope = isPlainObject(body) ? body : undefined
-  const apiError = envelope && isPlainObject(envelope.error) ? envelope.error : undefined
-
-  const source = apiError ?? envelope
+  const source = errorSource(envelope)
+  const isBff = source === envelope
   const rawCode = nonEmptyString(source?.code)
   const rawMessage = nonEmptyString(source?.message)
-  const requestId =
-    nonEmptyString(envelope?.requestId) ??
-    nonEmptyString(headers?.get('x-request-id')) ??
-    fallbackRequestId
-
-  const mappedCode = isErrorCode(rawCode)
-    ? rawCode
-    : rawCode === 'REQUEST_TIMEOUT'
-      ? 'NETWORK_ERROR'
-      : fallbackCodeForStatus(status)
+  const mappedCode = mapErrorCode(status, rawCode)
   const details = parseErrorDetails(source?.details)
   const mergedDetails: Record<string, unknown> = details ? { ...details } : {}
 
@@ -164,9 +161,9 @@ export function normalizeErrorResponse(
   }
 
   const isTransientUnknownBff =
-    !apiError && envelope?.retryable === true && (status === 408 || status === 409)
+    isBff && envelope?.retryable === true && (status === 408 || status === 409)
   const hasExplicitRetryable =
-    (!apiError && typeof envelope?.retryable === 'boolean' && isErrorCode(rawCode)) ||
+    (isBff && typeof envelope?.retryable === 'boolean' && isErrorCode(rawCode)) ||
     isTransientUnknownBff
   const retryable = hasExplicitRetryable
     ? (envelope!.retryable as boolean)
@@ -183,12 +180,12 @@ export function normalizeErrorResponse(
   })
 }
 
-export function normalizeThrownError(err: unknown, fallbackRequestId = 'unknown'): AppActorError {
+export function normalizeThrownError(err: unknown, requestId: string | null = null): AppActorError {
   if (isAppActorError(err)) {
     return err
   }
   if (isAbortError(err)) {
-    return createAbortedError(fallbackRequestId)
+    return createAbortedError(requestId)
   }
   const message =
     err instanceof Error && err.message ? err.message : 'Network request failed.'
@@ -197,8 +194,26 @@ export function normalizeThrownError(err: unknown, fallbackRequestId = 'unknown'
       code: 'NETWORK_ERROR',
       message,
       retryable: true,
-      requestId: fallbackRequestId,
+      requestId,
     },
     { cause: err },
   )
+}
+
+export function authRequiredError(
+  message = 'Authentication is required.',
+  requestId: string | null = null,
+  status?: number,
+): AppActorError {
+  return new AppActorError({
+    code: 'AUTH_REQUIRED',
+    message,
+    retryable: false,
+    requestId,
+    ...(status !== undefined ? { status } : {}),
+  })
+}
+
+export function isIdentityFailure(error: AppActorError): boolean {
+  return error.code === 'INVALID_IDENTITY_TOKEN' || error.code === 'AUTH_REQUIRED'
 }

@@ -1,18 +1,23 @@
 import { AppActorError } from './errors.js'
 import { parseOfferingsResult } from './internal/catalog.js'
-import { parseCustomerInfo } from './internal/checkout.js'
-import { decodeBase64 } from './internal/signature.js'
+import { decodeBase64 } from './internal/crypto.js'
+import { parseCustomerInfo } from './internal/customer.js'
+import { DEFAULT_TIMEOUT_MS } from './internal/http.js'
+import { isPlainObject } from './internal/shared.js'
+import { isLoopbackHost } from './internal/validation.js'
 import type {
   AppActorClientConfig,
   AppActorEnvironment,
   AppActorSessionMode,
   CustomerInfo,
+  DirectAppActorConfig,
   WebOfferingsResult,
+  WebUtmConfig,
 } from './types.js'
 
+export { DEFAULT_TIMEOUT_MS, isLoopbackHost }
 export const DEFAULT_BASE_PATH = '/api/billing'
 export const DEFAULT_API_BASE_URL = 'https://api.appactor.com'
-export const DEFAULT_TIMEOUT_MS = 15_000
 const MIN_TIMEOUT_MS = 100
 const MAX_TIMEOUT_MS = 300_000
 
@@ -33,8 +38,13 @@ export interface NormalizedConfig {
   readonly basePath: string
   readonly apiBaseUrl: string
   readonly timeoutMs: number
+  readonly utm: false | {
+    readonly storage: 'session' | 'local'
+    readonly ttlDays: number
+    readonly canCollect?: () => boolean
+  }
   readonly customFetch?: (input: string, init?: RequestInit) => Promise<Response>
-  readonly getToken?: (context: { forceRefresh: boolean }) => Promise<string | null> | string | null
+  readonly getToken?: DirectAppActorConfig['getToken']
   readonly initialOfferings: WebOfferingsResult | null
   readonly initialCustomerInfo: CustomerInfo | null
   readonly signingKeys?: Readonly<Record<string, string>>
@@ -50,40 +60,8 @@ function configError(
     code,
     message,
     retryable: false,
-    requestId: 'client_config',
+    requestId: null,
   })
-}
-
-const IPV4_LOOPBACK_RE = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
-const IPV6_MAPPED_HEX_LOOPBACK_RE = /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/
-
-function isIpv4Loopback(value: string): boolean {
-  const match = IPV4_LOOPBACK_RE.exec(value)
-  if (!match) return false
-  return Number(match[1]) <= 255 && Number(match[2]) <= 255 && Number(match[3]) <= 255
-}
-
-export function isLoopbackHost(hostname: string): boolean {
-  const normalized = hostname.replace(/\.$/, '').toLowerCase()
-  if (
-    normalized === 'localhost' ||
-    (normalized.endsWith('.localhost') && normalized.length > '.localhost'.length) ||
-    isIpv4Loopback(normalized)
-  ) {
-    return true
-  }
-  const ipv6 =
-    normalized.startsWith('[') && normalized.endsWith(']')
-      ? normalized.slice(1, -1)
-      : normalized
-  if (ipv6 === '::1') {
-    return true
-  }
-  if (ipv6.startsWith('::ffff:')) {
-    const tail = ipv6.slice('::ffff:'.length)
-    return isIpv4Loopback(tail) || IPV6_MAPPED_HEX_LOOPBACK_RE.test(ipv6)
-  }
-  return false
 }
 
 function normalizeBasePath(raw: string | undefined): string {
@@ -128,7 +106,7 @@ function normalizeSigningKeys(
   raw: Readonly<Record<string, string>> | undefined,
 ): Readonly<Record<string, string>> | undefined {
   if (raw === undefined) return undefined
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     throw configError('VALIDATION_ERROR', 'signingKeys must be an object mapping 16-hex key IDs to base64 Ed25519 keys.')
   }
   const copy: Record<string, string> = {}
@@ -169,6 +147,25 @@ function normalizeTimeoutMs(raw: number | undefined): number {
   return raw
 }
 
+function normalizeUtm(raw: AppActorClientConfig['utm']): NormalizedConfig['utm'] {
+  if (raw === undefined || raw === false) return false
+  if (raw !== true && !isPlainObject(raw)) {
+    throw configError('VALIDATION_ERROR', 'utm must be a boolean or a configuration object.')
+  }
+  const options: WebUtmConfig = raw === true ? {} : raw
+  const { storage = 'session', ttlDays = 7, canCollect } = options
+  if (storage !== 'session' && storage !== 'local') {
+    throw configError('VALIDATION_ERROR', "utm.storage must be 'session' or 'local'.")
+  }
+  if (!Number.isInteger(ttlDays) || ttlDays < 1 || ttlDays > 30) {
+    throw configError('VALIDATION_ERROR', 'utm.ttlDays must be an integer between 1 and 30.')
+  }
+  if (canCollect !== undefined && typeof canCollect !== 'function') {
+    throw configError('VALIDATION_ERROR', 'utm.canCollect must be a function.')
+  }
+  return { storage, ttlDays, canCollect }
+}
+
 export function validateConfig(
   config: AppActorClientConfig,
   signingOverrides?: SigningKeyOverrides,
@@ -199,25 +196,20 @@ export function validateConfig(
     throw configError('VALIDATION_ERROR', 'fetch must be a function when provided.')
   }
 
-  const getToken = session === 'direct' ? (config as { getToken?: unknown }).getToken : undefined
+  const getToken = config.session === 'direct' ? config.getToken : undefined
   if (session === 'direct' && typeof getToken !== 'function') {
     throw configError('VALIDATION_ERROR', "getToken callback is required when session is 'direct'.")
   }
-  const typedGetToken =
-    typeof getToken === 'function'
-      ? (getToken as (context: { forceRefresh: boolean }) => Promise<string | null> | string | null)
-      : undefined
-
   const basePath = session === 'backend' ? (config as { basePath?: string }).basePath : undefined
 
   const rawOfferings = config.initialOfferings ?? null
   const initialOfferings =
-    rawOfferings !== null ? parseOfferingsResult(rawOfferings, environment, 'client_config') : null
+    rawOfferings !== null ? parseOfferingsResult(rawOfferings, environment, null) : null
 
   const rawCustomerInfo =
     session === 'guest' ? null : ((config as { initialCustomerInfo?: CustomerInfo | null }).initialCustomerInfo ?? null)
   const initialCustomerInfo =
-    rawCustomerInfo !== null ? parseCustomerInfo(rawCustomerInfo, environment, 'client_config') : null
+    rawCustomerInfo !== null ? parseCustomerInfo(rawCustomerInfo, environment, null) : null
 
   const signingKeys = normalizeSigningKeys(signingOverrides?.signingKeys)
   const signingPublicKey = normalizeEd25519PublicKey(signingOverrides?.signingPublicKey, 'signingPublicKey')
@@ -233,8 +225,9 @@ export function validateConfig(
     basePath: normalizeBasePath(basePath),
     apiBaseUrl: normalizeApiBaseUrl(config.apiBaseUrl),
     timeoutMs: normalizeTimeoutMs(config.timeoutMs),
+    utm: normalizeUtm(config.utm),
     ...(config.fetch !== undefined ? { customFetch: config.fetch } : {}),
-    ...(typedGetToken !== undefined ? { getToken: typedGetToken } : {}),
+    ...(getToken !== undefined ? { getToken } : {}),
     ...(signingKeys !== undefined ? { signingKeys } : {}),
     ...(signingPublicKey !== undefined ? { signingPublicKey } : {}),
     ...(signingRootPublicKey !== undefined ? { signingRootPublicKey } : {}),

@@ -7,8 +7,8 @@ import {
 } from 'node:crypto'
 import { AppActorError, isAppActorError } from '../src/errors.js'
 import { createInternalAppActor } from '../src/internal/client.js'
-import { sha256Hex } from '../src/internal/signature.js'
-import type { CustomerInfo } from '../src/types.js'
+import { sha256Hex } from '../src/internal/crypto.js'
+import { createAppActor, hasActiveEntitlement, type CustomerInfo } from '../src/index.js'
 
 const PK = 'pk_sandbox_auth_123'
 const API_BASE = 'https://api.sandbox.appactor.test'
@@ -139,6 +139,131 @@ function deferred<T>() {
 }
 
 describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
+  for (const code of ['AUTH_ERROR', 'INVALID_API_KEY']) {
+    test(`direct 401 ${code} surfaces INVALID_API_KEY without refreshing or clearing CustomerInfo`, async () => {
+      const initial = makeCustomerInfo()
+      const contexts: boolean[] = []
+      const events: Array<CustomerInfo | null> = []
+      const client = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        initialCustomerInfo: initial,
+        getToken: (ctx) => {
+          contexts.push(Boolean(ctx?.forceRefresh))
+          return makeJwt({ sub: 'user' })
+        },
+        fetch: async () => Response.json(
+          { error: { code, message: 'Invalid API key.' }, requestId: 'req_pk' },
+          { status: 401 },
+        ),
+      })
+      client.onCustomerInfoChanged((info) => events.push(info))
+      await expect(client.getCustomerInfo()).rejects.toMatchObject({
+        code: 'INVALID_API_KEY',
+        status: 401,
+        message: 'Invalid API key.',
+        requestId: 'req_pk',
+        retryable: false,
+      })
+      expect(contexts).toEqual([false])
+      expect(client.getCustomerInfoSnapshot()).toEqual(initial)
+      expect(events).toEqual([])
+    })
+  }
+
+  for (const code of ['INVALID_IDENTITY_TOKEN', 'AUTH_REQUIRED']) {
+    test(`unsigned 401 ${code} prompts one refresh without writing session state`, async () => {
+      const initial = makeCustomerInfo()
+      const contexts: boolean[] = []
+      const client = createInternalAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        initialCustomerInfo: initial,
+        getToken: (ctx) => {
+          contexts.push(Boolean(ctx?.forceRefresh))
+          return ctx?.forceRefresh ? null : 'jwt'
+        },
+        fetch: async () => Response.json(
+          { code, message: 'Expired jwt', requestId: 'body_id', retryable: true, data: makeCustomerInfo({ accessStatus: 'inactive' }) },
+          { status: 401, headers: { 'X-Request-Id': 'req_auth' } },
+        ),
+      })
+      await expect(client.getCustomerInfo()).rejects.toMatchObject({
+        code, status: 401, requestId: 'req_auth', retryable: false, message: 'Expired [redacted]',
+      })
+      expect(contexts).toEqual([false, true])
+      expect(client.getCustomerInfoSnapshot()).toEqual(initial)
+    })
+  }
+
+  test('an unsigned 401 on the refreshed request cannot clear the snapshot', async () => {
+    const initial = makeCustomerInfo()
+    let calls = 0
+    const client = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'direct',
+      initialCustomerInfo: initial,
+      getToken: (ctx) => makeJwt({ sub: 'user', iat: ctx?.forceRefresh ? 2 : 1 }),
+      fetch: async () => {
+        calls += 1
+        const code = calls === 1 ? 'INVALID_IDENTITY_TOKEN' : 'AUTH_REQUIRED'
+        return Response.json({ error: { code } }, { status: 401 })
+      },
+    })
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED', requestId: null })
+    expect(calls).toBe(2)
+    expect(client.getCustomerInfoSnapshot()).toEqual(initial)
+  })
+
+  test('guest 401 preserves INVALID_GUEST_SECRET and redacts the bearer', async () => {
+    const client = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'guest',
+      fetch: async (_, init) => {
+        const bearer = new Headers(init?.headers).get('Authorization')
+        return Response.json(
+          { error: { code: 'INVALID_GUEST_SECRET', message: `Invalid ${bearer}` }, requestId: 'req_guest' },
+          { status: 401 },
+        )
+      },
+    })
+    await expect(client.resumeCheckout('att_guest')).rejects.toMatchObject({
+      code: 'INVALID_GUEST_SECRET', message: 'Invalid Bearer [redacted]', requestId: 'req_guest', retryable: false,
+    })
+  })
+
+  test('401 ignores text/plain JSON and fails closed on a partial signature', async () => {
+    const initial = makeCustomerInfo()
+    const headers = new Headers({ 'Content-Type': 'text/plain; note=application/json', 'X-Request-Id': 'req_header' })
+    let refreshes = 0
+    const client = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'direct',
+      initialCustomerInfo: initial,
+      getToken: (ctx) => {
+        if (ctx?.forceRefresh) refreshes += 1
+        return 'jwt'
+      },
+      fetch: async () => new Response(
+        JSON.stringify({ error: { code: 'INVALID_IDENTITY_TOKEN', message: 'Forged' }, requestId: 'fake' }),
+        { status: 401, headers },
+      ),
+    })
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({
+      code: 'AUTH_REQUIRED', message: 'Authentication is required.', requestId: 'req_header',
+    })
+    headers.set('Content-Type', 'application/json')
+    headers.set('X-AppActor-Signature', 'invalid')
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'SIGNATURE_INVALID' })
+    expect(refreshes).toBe(0)
+    expect(client.getCustomerInfoSnapshot()).toEqual(initial)
+  })
+
   test('coerces unsigned 401 JSON body with forged code/details/requestId to AUTH_REQUIRED using header requestId only', async () => {
     const kp = makeEd25519KeyPair()
     const jwt = makeJwt({ iss: 'https://issuer.test', sub: 'user_forged_401' })
@@ -191,14 +316,14 @@ describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
       expect(isAppActorError(err)).toBe(true)
       const appErr = err as AppActorError
       expect(appErr.code).toBe('AUTH_REQUIRED')
-      expect(appErr.requestId).toBe('unknown')
+      expect(appErr.requestId).toBeNull()
       expect(appErr.details).toBeUndefined()
     }
 
     client.destroy()
   })
 
-  test('ignores forged JSON text in non-JSON 403/409 responses so canonical codes, details, and requestId cannot be spoofed', async () => {
+  test('ignores forged JSON text in non-JSON 4xx/5xx responses so canonical codes, details, and requestId cannot be spoofed', async () => {
     const kp = makeEd25519KeyPair()
     const jwt = makeJwt({ iss: 'https://issuer.test', sub: 'user_nonjson' })
     let nextStatus = 403
@@ -229,9 +354,11 @@ describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
       }) as unknown as typeof fetch,
     })
 
-    for (const [status, headerId] of [
-      [403, 'req_hdr_403'],
-      [409, null],
+    for (const [status, headerId, code] of [
+      [403, 'req_hdr_403', 'FORBIDDEN'],
+      [404, null, 'NOT_FOUND'],
+      [409, null, 'CONFLICT'],
+      [500, 'req_hdr_500', 'SERVER_ERROR'],
     ] as const) {
       nextStatus = status
       nextReqHeader = headerId
@@ -241,16 +368,31 @@ describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
       } catch (err) {
         expect(isAppActorError(err)).toBe(true)
         const appErr = err as AppActorError
-        expect(appErr.code).toBe('VALIDATION_ERROR')
+        expect(appErr.code).toBe(code)
         expect(appErr.status).toBe(status)
-        expect(appErr.retryable).toBe(false)
-        expect(appErr.requestId).toBe(headerId ?? 'unknown')
-        expect(appErr.details).toEqual({ status })
+        expect(appErr.retryable).toBe(status >= 500)
+        expect(appErr.requestId).toBe(headerId)
+        expect(appErr.details).toEqual(status >= 500 ? undefined : { status })
         expect(appErr.message).toBe(`Request failed with status ${status}.`)
       }
     }
 
     client.destroy()
+  })
+
+  test('catalog 403 exposes the API message for a non-web public key', async () => {
+    const client = createInternalAppActor({
+      publicKey: PK,
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async () => Response.json(
+        { error: { code: 'FORBIDDEN', message: 'Web catalog requires a web app key.' }, requestId: 'req_web' },
+        { status: 403, headers: { 'Content-Type': 'application/json; charset=utf-8' } },
+      ),
+    })
+    await expect(client.getOfferings()).rejects.toMatchObject({
+      code: 'FORBIDDEN', status: 403, message: 'Web catalog requires a web app key.', requestId: 'req_web',
+    })
   })
 
   test('ignores forged JSON text in catalog 403 text/plain response', async () => {
@@ -284,7 +426,7 @@ describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
     } catch (err) {
       expect(isAppActorError(err)).toBe(true)
       const appErr = err as AppActorError
-      expect(appErr.code).toBe('VALIDATION_ERROR')
+      expect(appErr.code).toBe('FORBIDDEN')
       expect(appErr.status).toBe(403)
       expect(appErr.retryable).toBe(false)
       expect(appErr.requestId).toBe('req_catalog_hdr_403')
@@ -297,6 +439,29 @@ describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
 })
 
 describe('catalog epoch decoupling and clearDirectSessionState', () => {
+  test('sync and async undefined tokens sign out without a billing request', async () => {
+    for (const getToken of [() => undefined, async () => undefined]) {
+      let requests = 0
+      const client = createAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        initialCustomerInfo: makeCustomerInfo(),
+        getToken,
+        fetch: async () => {
+          requests++
+          throw new Error('Unexpected request')
+        },
+      })
+      const events: Array<CustomerInfo | null> = []
+      client.onCustomerInfoChanged((info) => events.push(info))
+      await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+      expect(client.getCustomerInfoSnapshot()).toBeNull()
+      expect(events).toEqual([null])
+      expect(requests).toBe(0)
+    }
+  })
+
   test('signed-out direct getCustomerInfo() and account switch do not abort in-flight getOfferings(), while destroy() does', async () => {
     const kp = makeEd25519KeyPair()
     const jwtA = makeJwt({ iss: 'https://issuer.test', sub: 'user_A' })
@@ -347,7 +512,7 @@ describe('catalog epoch decoupling and clearDirectSessionState', () => {
     const offerings3 = client.getOfferings()
     await catalogStarted.promise
     client.destroy()
-    await expect(offerings3).rejects.toMatchObject({ code: 'ABORTED', requestId: 'client_destroyed' })
+    await expect(offerings3).rejects.toMatchObject({ code: 'ABORTED', requestId: null })
   })
 })
 
@@ -388,7 +553,7 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
       if (info === null && !listenerTriggered) {
         listenerTriggered = true
         // Trigger a new auth-scoped SDK call synchronously inside the clear listener
-        triggered = client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' })
+        triggered = client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' })
       }
     })
 
@@ -428,7 +593,7 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
         logoutRan = true
         // Restore user B inside listener and issue a billing call on the newly cleared session
         currentToken = jwtB
-        portalTriggered = client2.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' })
+        portalTriggered = client2.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' })
       }
     })
 
@@ -451,7 +616,7 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     let mode: 'seed_a' | 'a_401_then_null' | 'slow_a' | 'slow_b' = 'seed_a'
     let getTokenCalls = 0
     const fetch401Started = deferred<void>()
-    const fetch401Gate = deferred<Response>()
+    const fetch401Gate = deferred<void>()
 
     const client = createInternalAppActor({
       publicKey: PK,
@@ -474,7 +639,8 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
         seenAuth.push(auth)
         if (seenAuth.length === 2) {
           fetch401Started.resolve()
-          return fetch401Gate.promise
+          await fetch401Gate.promise
+          return signedBillingJson(kp, input, init, { error: { code: 'AUTH_REQUIRED' } }, 401)
         }
         return signedBillingJson(kp, input, init, { data: makeCustomerInfo() })
       }) as typeof fetch,
@@ -497,13 +663,13 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
 
     // Trigger the 401 refresh failure and confirm both callers settle cleanly.
     mode = 'a_401_then_null'
-    fetch401Gate.resolve(new Response('', { status: 401 }))
+    fetch401Gate.resolve()
     const [err1, err2] = await Promise.all([
       clearing401.catch((e) => e),
       slowCallA.catch((e) => e),
     ])
     expect(err1).toMatchObject({ code: 'AUTH_REQUIRED' })
-    expect(err2).toMatchObject({ code: 'ABORTED', requestId: 'client_epoch_changed' })
+    expect(err2).toMatchObject({ code: 'ABORTED', requestId: null })
     expect(getTokenCalls).toBe(4)
 
     // User B must not reuse user A's pending token request.
@@ -699,7 +865,7 @@ describe('guest singleflight and getToken abort/forceRefresh/401 handling', () =
     await expect(destroyedCall).rejects.toMatchObject({
       code: 'ABORTED',
       retryable: false,
-      requestId: 'client_destroyed',
+      requestId: null,
     })
   })
 
@@ -725,7 +891,7 @@ describe('guest singleflight and getToken abort/forceRefresh/401 handling', () =
       },
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         if (return401) {
-          return new Response('', { status: 401, headers: { 'X-Request-Id': 'req_401_ctx' } })
+          return Response.json({ error: { code: 'AUTH_REQUIRED' } }, { status: 401 })
         }
         return signedBillingJson(kp, input, init, { data: makeCustomerInfo() })
       }) as typeof fetch,
@@ -736,7 +902,7 @@ describe('guest singleflight and getToken abort/forceRefresh/401 handling', () =
 
     await client.getCustomerInfo()
     expect(seenContexts).toEqual([{ forceRefresh: false }])
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     return401 = true
     abortOnRefresh = true
@@ -750,7 +916,7 @@ describe('guest singleflight and getToken abort/forceRefresh/401 handling', () =
       { forceRefresh: true },
     ])
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     client.destroy()

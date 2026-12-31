@@ -1,10 +1,10 @@
 # Backend BFF Setup (`session: 'backend'`)
 
-Use `session: 'backend'` when you already operate a merchant server and session cookie. Your AppActor secret key (`sk_`) stays strictly on the server and calls `/v1/web/*`, while the browser talks only to same-origin `/api/billing/*`.
+Use `session: 'backend'` when you already operate a merchant server and session cookie. Your AppActor secret key (`sk_`) stays strictly on the server and calls `/v1/web/*`, while the browser sends billing requests to same-origin `/api/billing/*`. Email recovery uses the public billing API through the BFF.
 
 ## Prerequisites (AppActor Dashboard)
 
-1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**.
+1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**. Use the key as issued and select `environment: 'sandbox' | 'production'` separately.
 2. Connect Stripe separately for **Production** and **Sandbox** under the **Stripe** tab.
 3. Sync your Stripe products in **Catalog › Products** and attach at least one **Entitlement** to each product.
 4. Under **Dashboard → App → Stripe policies → Web checkout**, select your **Web offering**, tick **Allowed prices**, and register exact **Allowed redirect URLs** (**Allowed redirect URLs** also gates browser `Origin` checks for `/v1/billing/*` requests).
@@ -17,16 +17,17 @@ Every BFF endpoint must:
 - Enforce CSRF checks (return **`403 FORBIDDEN`** on failure):
   - **Mutating `POST` routes:** verify exact `Origin` match + `X-AppActor-CSRF: 1` + reject `Sec-Fetch-Site: cross-site`.
   - **Read-only `GET` routes:** verify `Sec-Fetch-Site === 'same-origin'` when sent (reject `cross-site`), verify exact `Origin` if present, and require `X-AppActor-CSRF: 1` (or verified `HttpOnly` session cookie).
-- Forward `Idempotency-Key` on checkout creation (and portal creation when supplied), and normalize errors to `{ code, message, retryable, requestId, details? }`.
-- **Mask upstream `401` (invalid `sk_`) as `503`:** If AppActor rejects your server secret key with HTTP `401`, return HTTP `503` (`{ code: 'NETWORK_ERROR', retryable: true, ... }`) instead of `401 AUTH_REQUIRED`, so the SDK does not clear cached user state.
+- Forward `Idempotency-Key` on checkout creation (and portal creation when supplied), and normalize errors to `{ code, message, retryable, requestId, details? }`. Preserve the server ID when present and use `null` otherwise (`requestId: string | null`).
+- **Mask upstream `401` (invalid `sk_`) as `503`:** If AppActor rejects your server secret key with HTTP `401`, return HTTP `503` (`{ code: 'SERVER_ERROR', retryable: true, ... }`) instead of `401 AUTH_REQUIRED`, so the SDK does not clear cached user state.
 
-| Browser Endpoint | Upstream AppActor Call (`Bearer sk_...`) | Required Upstream Fields & Notes |
+| Browser Endpoint | Upstream AppActor call (`Bearer sk_...` except for recovery) | Required Upstream Fields & Notes |
 | --- | --- | --- |
-| `POST /api/billing/checkout` | `POST /v1/web/checkout/sessions` | Binds `appId`, `environment`, `offeringKey`, `packageKey`, `revision`, `successUrl`, `cancelUrl`, and verified `appUserId` (or SHA-256 `guestSessionHash` when `mode === 'guest'`, minting an `HttpOnly` guest cookie if absent). Consume `mode` locally and **do not** forward `mode` upstream (strict schema rejects unknown fields). Forward required `Idempotency-Key` (for SDK checkout) and optional `customerEmail`, `locale`, and `utm`. Returns `{ attemptId, url, status }`. |
+| `POST /api/billing/checkout` | `POST /v1/web/checkout/sessions` | Binds `appId`, `environment`, `offeringKey`, `packageKey`, `revision`, `successUrl`, `cancelUrl`, and verified `appUserId` (or SHA-256 `guestSessionHash` when `mode === 'guest'`, minting an `HttpOnly` guest cookie if absent). Consume `mode` locally and **do not** forward `mode` upstream (strict schema rejects unknown fields). Forward required `Idempotency-Key` (for SDK checkout) and optional `customerEmail`, `locale`, and `utm`. Preserve `attemptId`, `url` and the server’s `reused` flag. The SDK defaults an omitted flag to `false`. |
 | `GET /api/billing/checkout/:attemptId` | `GET /v1/web/checkout/sessions/:attemptId?environment=<env>&...` | Requires query param `environment` plus **exactly one** of `appUserId` or `guestSessionHash` (and optional `appId`). Verifies `:attemptId` belongs to the current signed-in session or guest `HttpOnly` cookie (`404`/`403` otherwise). |
 | `GET /api/billing/entitlements` | `GET /v1/web/users/:id/entitlements?environment=<env>` | Signed-in session only (`401 AUTH_REQUIRED` otherwise). Requires `environment` query param (optional `appId`). |
 | `POST /api/billing/portal` | `POST /v1/web/billing-portal/sessions` | Signed-in session only (`401 AUTH_REQUIRED` for guest). Sends `appUserId`, `returnUrl`, `environment` (plus optional `appId`, `subscriptionId`, `locale`, and `Idempotency-Key`). Returns `{ url }`. |
-| `POST /api/billing/checkout/:attemptId/redemption-link` | `POST /v1/web/redemption-links` | Guest `HttpOnly` session matching `:attemptId` only; explicit user click only. Sends `appId`, `environment`, `attemptId`, `guestSessionHash`, `bounceBaseUrl`, and optional `regenerate` (`boolean`). Returns `{ redemptionUrl }`. |
+| `POST /api/billing/checkout/:attemptId/redemption-link` | `POST /v1/web/redemption-links` | Guest `HttpOnly` session matching `:attemptId` only; explicit user click only. Sends `appId`, `environment`, `attemptId`, `guestSessionHash`, `bounceBaseUrl`, and optional `regenerate` (`boolean`). Forward the upstream `data` object unchanged. The SDK exposes `{ url }` from `createRedemptionLink()`. |
+| `POST /api/billing/redemption-links/recover` | `POST /v1/billing/guest/redemption-links/recover` using `X-API-Key: pk_...` | Receives `{ email }`. The BFF supplies the environment and verified origin. Requires no guest cookie and returns `{ accepted: true }` when enabled. |
 
 ## Configure Allowed Redirect URLs
 
@@ -49,40 +50,71 @@ Under **Dashboard → App → Stripe policies → Web checkout → Allowed redir
 
 ## 1. Initialize Browser Client
 
+Use the same Web key, environment and `basePath` on the pricing and return pages. Match the environment to the BFF's `APPACTOR_ENV`. The SDK fetches the signed catalog directly from `https://api.appactor.com` by default. Allow that origin in CSP `connect-src` or set `apiBaseUrl` for a catalog proxy. A trusted `initialOfferings` seed covers only the first call. Passing `{ forceRefresh: true }` discards the seed.
+
+This example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or supply `canCollect` to check consent. Use `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
+
 ```ts
-import { createAppActor, readUtmParams } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement } from '@appactor/web'
 
 const appactor = createAppActor({
-  publicKey: 'pk_sandbox_...', // public catalog verification only
+  publicKey: 'pk_...',
   environment: 'sandbox',
   session: 'backend',
   basePath: '/api/billing',
+  utm: true,
 })
 
-// Note: `getOfferings()` fetches signed public catalog data directly from `https://api.appactor.com`
-// by default. Allow that origin in your CSP `connect-src`, seed with `initialOfferings`, or override
-// with `apiBaseUrl` if you proxy catalog requests through your own origin.
-
-const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  // info is CustomerInfo | null
-  console.log('premium:', appactor.hasEntitlement('premium', info))
-})
-
-const { currentOffering } = await appactor.getOfferings()
-const pkg = currentOffering?.packages[0]
-if (pkg) {
-  const { attemptId, url } = await appactor.checkout(pkg, {
-    mode: 'account', // or 'guest'
-    utm: readUtmParams(),
-  })
-  try {
-    sessionStorage.setItem('last_attempt_id', attemptId)
-  } catch {
-    // ignore blocked storage
+const unsubscribe = appactor.onCheckoutEvent(event => {
+  if (event.type === 'checkout.pending') {
+    console.log('Payment processing', event.attemptId)
   }
+})
+
+// Call from a buy button.
+export async function startCheckout(mode: 'account' | 'guest') {
+  const { currentOffering } = await appactor.getOfferings()
+  const pkg = currentOffering?.packages[0]
+  if (!pkg) return
+  const { attemptId, url, reused } = await appactor.checkout(pkg, { mode })
+  if (reused) console.log('Continuing an existing checkout', attemptId)
+  window.location.assign(url)
+}
+
+// Run on the success route configured by the BFF.
+export async function handleCheckoutReturn(redeemButton: HTMLButtonElement) {
+  redeemButton.hidden = true
+  if (new URLSearchParams(window.location.search).get('checkout') !== 'return') return
+  if (!appactor.getPendingCheckoutAttemptId()) return
+  const attempt = await appactor.resumeCheckout()
+  if (attempt.status === 'claimed' && attempt.customerInfo) {
+    const info = attempt.customerInfo
+    console.log('Premium access', hasActiveEntitlement(info, 'premium'))
+  }
+  if (attempt.redemptionEligible) {
+    redeemButton.hidden = false
+    redeemButton.onclick = async () => {
+      const { url } = await appactor.createRedemptionLink(attempt.attemptId)
+      window.location.assign(url)
+    }
+  }
+  return attempt
+}
+
+export async function recoverGuestPurchase(email: string) {
+  return appactor.requestRedemptionEmail(email)
+}
+
+// Call from the signed-in customer's Manage billing button.
+export async function manageBilling() {
+  const { url } = await appactor.createPortalSession()
   window.location.assign(url)
 }
 ```
+
+The SDK tracks the pending ID in this tab. If your server restores the ID separately, call `resumeCheckout(attemptId)`. All statuses except `pending_payment` clear the matching pending ID. Keep the returned `attempt.attemptId` for redemption. The BFF manages the guest cookie, so `storagePersisted` is exclusive to `session: 'guest'`.
+
+A claimed checkout already attempts to refresh customer info. If the refresh fails, `customerInfo` is absent. An explicit BFF 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` during status polling clears the customer snapshot. See [SDK errors](../README.md#error-handling) for the canonical codes.
 
 ## 2. Self-Contained Server Handler Examples (Fetch API / Workers / Node)
 
@@ -90,6 +122,7 @@ if (pkg) {
 interface Env {
   APPACTOR_API_BASE_URL: string
   APPACTOR_SECRET_KEY: string // sk_ — server-side only
+  APPACTOR_PUBLIC_KEY: string // pk_ for guest email recovery
   APPACTOR_WEB_APP_ID: string
   APPACTOR_ENV: 'production' | 'sandbox'
   PUBLIC_APP_ORIGIN: string
@@ -115,7 +148,7 @@ function errorResponse(
   message: string,
   status: number,
   retryable = false,
-  requestId = crypto.randomUUID(),
+  requestId: string | null = null,
   details?: Record<string, unknown>,
 ): Response {
   return json({ code, message, retryable, requestId, ...(details ? { details } : {}) }, status)
@@ -136,17 +169,20 @@ function verifyCsrf(req: Request, env: Env, mutating: boolean): Response | null 
   return null
 }
 
-function normalizeUpstreamError(payload: unknown, status: number) {
+function normalizeUpstreamError(payload: unknown, upstream: Response) {
+  const { status } = upstream
   const envelope = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : undefined
   const apiError =
     typeof envelope?.error === 'object' && envelope.error !== null
       ? (envelope.error as Record<string, unknown>)
       : undefined
-  const requestId = typeof envelope?.requestId === 'string' ? envelope.requestId : crypto.randomUUID()
-  const isTransientStatus =
-    status === 408 || status === 429 || status === 502 || status === 503 || status === 504 || status >= 500
-  const fallbackCode =
-    status === 429 ? 'RATE_LIMITED' : isTransientStatus ? 'NETWORK_ERROR' : 'VALIDATION_ERROR'
+  const requestId = upstream.headers.get('x-request-id') ??
+    (typeof envelope?.requestId === 'string' ? envelope.requestId : null)
+  const isTransientStatus = status === 408 || status === 429 || status >= 500
+  const statusCodes: Record<number, string> = {
+    403: 'FORBIDDEN', 404: 'NOT_FOUND', 408: 'NETWORK_ERROR', 409: 'CONFLICT', 429: 'RATE_LIMITED',
+  }
+  const fallbackCode = status >= 500 ? 'SERVER_ERROR' : statusCodes[status] ?? 'VALIDATION_ERROR'
   return {
     code: typeof apiError?.code === 'string' ? apiError.code : fallbackCode,
     message: typeof apiError?.message === 'string' ? apiError.message : `Request failed with status ${status}.`,
@@ -160,24 +196,25 @@ async function forwardUpstream(upstream: Response, extraHeaders?: HeadersInit): 
   const responseHeaders = new Headers(extraHeaders)
   const retryAfter = upstream.headers.get('retry-after')
   if (retryAfter !== null) responseHeaders.set('Retry-After', retryAfter)
-  // Mask upstream 401 (invalid/revoked sk_) as 503 so the SDK does not clear client user state.
+  const mediaType = upstream.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  const payload = mediaType === 'application/json' ? await upstream.json().catch(() => null) : null
+  // The BFF supplies the upstream credential. Its rejection is a service error.
   if (upstream.status === 401) {
     return json(
       {
-        code: 'NETWORK_ERROR',
+        code: 'SERVER_ERROR',
         message: 'Billing service temporarily unavailable.',
         retryable: true,
-        requestId: upstream.headers.get('x-request-id') ?? crypto.randomUUID(),
+        requestId: normalizeUpstreamError(payload, upstream).requestId,
       },
       503,
       responseHeaders,
     )
   }
-  const payload = await upstream.json().catch(() => null)
   if (upstream.ok && payload && typeof payload === 'object' && 'data' in payload) {
     return json((payload as { data: unknown }).data, upstream.status, responseHeaders)
   }
-  return json(normalizeUpstreamError(payload, upstream.status), upstream.status, responseHeaders)
+  return json(normalizeUpstreamError(payload, upstream), upstream.status, responseHeaders)
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -368,13 +405,33 @@ export async function handleRedemptionLink(
   })
   return forwardUpstream(upstream)
 }
+
+// 6. POST /api/billing/redemption-links/recover
+export async function handleRedemptionEmail(req: Request, env: Env): Promise<Response> {
+  const csrfErr = verifyCsrf(req, env, true)
+  if (csrfErr) return csrfErr
+
+  const { email } = (await req.json()) as { email: string }
+  const upstream = await fetch(`${env.APPACTOR_API_BASE_URL}/v1/billing/guest/redemption-links/recover`, {
+    method: 'POST',
+    headers: {
+      'X-API-Key': env.APPACTOR_PUBLIC_KEY,
+      'Content-Type': 'application/json',
+      Origin: env.PUBLIC_APP_ORIGIN,
+    },
+    body: JSON.stringify({ environment: env.APPACTOR_ENV, email }),
+  })
+  return forwardUpstream(upstream)
+}
 ```
 
 ## 3. Cleanup
 
 ```ts
-unsubscribe()
-appactor.destroy()
+export function disposeBilling() {
+  unsubscribe()
+  appactor.destroy()
+}
 ```
 
 See also: [README](../README.md) · [Guest Checkout](./guest.md) · [Firebase Auth](./firebase-auth.md) · [Supabase Auth](./supabase-auth.md) · [Clerk](./clerk.md) · [Custom OIDC](./custom-oidc.md)

@@ -5,6 +5,7 @@ import type {
   AppActorClientConfig,
   BackendAppActorClient,
   BackendAppActorConfig,
+  CustomerInfo,
   DirectAppActorClient,
   DirectAppActorConfig,
   GuestAppActorClient,
@@ -21,4 +22,19 @@ export function createAppActor(config: GuestAppActorConfig): GuestAppActorClient
 export function createAppActor(config: AppActorClientConfig): AppActorClient
 export function createAppActor(config: AppActorClientConfig): AppActorClient {
   return createClientFromConfig(validateConfig(config))
+}
+
+/** Checks access at the snapshot's server-supplied fetchedAt time. Refresh CustomerInfo for current access. */
+export function hasActiveEntitlement(
+  info: CustomerInfo | null | undefined,
+  entitlementKey: string,
+): boolean {
+  if (!entitlementKey || info?.accessStatus !== 'active') return false
+  const fetchedAt = Date.parse(info.fetchedAt)
+  return info.entitlements.some(
+    (entitlement) =>
+      entitlement.key === entitlementKey &&
+      entitlement.isActive === true &&
+      (entitlement.expiresAt === null || Date.parse(entitlement.expiresAt) > fetchedAt),
+  )
 }

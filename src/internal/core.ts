@@ -1,8 +1,11 @@
 import type { NormalizedConfig } from '../config.js'
-import { createAbortedError } from './error-utils.js'
 import type { CustomerInfo, CustomerInfoListener } from '../types.js'
 import { createBillingRuntime, type BillingRuntime } from './billing.js'
+import { createCheckoutEvents } from './checkout-events.js'
 import { createHttpTransport, type HttpTransport } from './http.js'
+import { createPendingCheckout } from './session-storage.js'
+import { createUtmStore } from './utm-storage.js'
+import { assertStillActive, createAbortedError, monotonicMs } from './shared.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_PLAUSIBLE_TIMESTAMP,
@@ -12,50 +15,12 @@ import {
 const MAX_SLEEP_DRIFT_MS = 30_000
 const CLOCK_RECALIBRATION_DRIFT_SECONDS = 15
 
-function monotonicMs(): number {
-  if (typeof globalThis.performance?.now === 'function') {
-    const ms = globalThis.performance.now()
-    if (Number.isFinite(ms) && ms >= 0) {
-      return ms
-    }
-  }
-  return Date.now()
-}
-
-function parseFiniteIsoMs(value: unknown): number | null {
-  if (typeof value !== 'string' || value.length === 0) return null
-  const ms = Date.parse(value)
-  return Number.isFinite(ms) ? ms : null
-}
-
-export function hasEntitlementValue(
-  key: string,
-  info: CustomerInfo | null | undefined,
-  nowMs?: number,
-): boolean {
-  if (!key || !info || info.accessStatus !== 'active') {
-    return false
-  }
-  return info.entitlements.some((ent) => {
-    if (ent.key !== key || ent.isActive !== true) {
-      return false
-    }
-    if (nowMs !== undefined && Number.isFinite(nowMs) && ent.willRenew === false) {
-      const expiresAtMs = parseFiniteIsoMs(ent.expiresAt)
-      if (expiresAtMs !== null && nowMs >= expiresAtMs) {
-        return false
-      }
-    }
-    return true
-  })
-}
-
-export function cloneCustomerInfo(info: CustomerInfo): CustomerInfo {
-  return {
+function createCustomerInfoSnapshot(info: CustomerInfo): CustomerInfo {
+  return Object.freeze({
     ...info,
-    entitlements: info.entitlements.map((ent) => ({ ...ent })),
-    subscriptions: info.subscriptions.map((sub) => ({ ...sub })),
-  }
+    entitlements: Object.freeze(info.entitlements.map((ent) => Object.freeze({ ...ent }))),
+    subscriptions: Object.freeze(info.subscriptions.map((sub) => Object.freeze({ ...sub }))),
+  })
 }
 
 function areArraysEqual<T>(
@@ -106,14 +71,16 @@ export interface ClientCore {
   readonly config: NormalizedConfig
   readonly http: HttpTransport
   readonly billing: BillingRuntime
+  readonly pendingCheckout: ReturnType<typeof createPendingCheckout>
+  readonly utm: ReturnType<typeof createUtmStore>
+  readonly checkoutEvents: ReturnType<typeof createCheckoutEvents>
   getEpoch(): number
   isDestroyed(): boolean
   isClockCalibrated(): boolean
   getCalibratedNowSeconds(): number
   calibrateClock(serverTimestampSec: number): boolean
-  assertActive(signal?: AbortSignal): void
+  assertActive(signal?: AbortSignal, expectedEpoch?: number, requestId?: string | null): void
   getCustomerInfoSnapshot(): CustomerInfo | null
-  hasEntitlement(key: string): boolean
   nextCustomerInfoSeq(): number
   commitCustomerInfo(info: CustomerInfo, requestEpoch: number, seq: number): boolean
   clearCustomerInfo(requestEpoch: number, seq: number, notify?: boolean): boolean
@@ -133,56 +100,16 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
   let customerInfoSeq = 0
   let latestCommittedInfoSeq = 0
   let customerInfo: CustomerInfo | null = config.initialCustomerInfo
-    ? cloneCustomerInfo(config.initialCustomerInfo)
+    ? createCustomerInfoSnapshot(config.initialCustomerInfo)
     : null
-  let customerInfoFetchedAtMs: number | null = null
-  let customerInfoCommittedMonoMs: number | null = null
-  let customerInfoCommittedWallMs: number | null = null
-  const getCustomerInfoElapsedMs = (monoNow: number, wallNow: number): number | null => {
-    if (customerInfoCommittedMonoMs === null || !Number.isFinite(monoNow)) {
-      return null
-    }
-    const monoDelta = Math.max(0, monoNow - customerInfoCommittedMonoMs)
-    if (customerInfoCommittedWallMs !== null && Number.isFinite(wallNow)) {
-      const wallDelta = Math.max(0, wallNow - customerInfoCommittedWallMs)
-      if (wallDelta - monoDelta > MAX_SLEEP_DRIFT_MS) {
-        return Math.max(monoDelta, wallDelta)
-      }
-    }
-    return monoDelta
-  }
-  const setCustomerInfoAnchor = (info: CustomerInfo | null) => {
-    if (!info) {
-      customerInfoFetchedAtMs = null
-      customerInfoCommittedMonoMs = null
-      customerInfoCommittedWallMs = null
-      return
-    }
-    const fetchedAtMs = parseFiniteIsoMs(info.fetchedAt)
-    const monoNow = monotonicMs()
-    const wallNow = Date.now()
-    if (customerInfoFetchedAtMs !== null && fetchedAtMs !== null) {
-      const currentElapsedMs = getCustomerInfoElapsedMs(monoNow, wallNow)
-      const currentEffectiveMs =
-        currentElapsedMs !== null ? customerInfoFetchedAtMs + currentElapsedMs : customerInfoFetchedAtMs
-      if (fetchedAtMs <= currentEffectiveMs) {
-        return
-      }
-    }
-    customerInfoFetchedAtMs = fetchedAtMs
-    const hasValidAnchor = fetchedAtMs !== null && Number.isFinite(monoNow)
-    customerInfoCommittedMonoMs = hasValidAnchor ? monoNow : null
-    customerInfoCommittedWallMs = hasValidAnchor && Number.isFinite(wallNow) ? wallNow : null
-  }
-  setCustomerInfoAnchor(customerInfo)
   const activeControllers = new Set<AbortController>()
   const epochAgnosticControllers = new Set<AbortController>()
   const listeners = new Set<CustomerInfoListener>()
 
-  const abortControllers = (set: Set<AbortController>, reason: string) => {
+  const abortControllers = (set: Set<AbortController>) => {
     const controllers = Array.from(set)
     set.clear()
-    const abortError = createAbortedError(reason)
+    const abortError = createAbortedError()
     for (const controller of controllers) {
       controller.abort(abortError)
     }
@@ -201,6 +128,9 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     config,
     http,
     billing: undefined as unknown as BillingRuntime,
+    pendingCheckout: createPendingCheckout(config),
+    utm: createUtmStore(config),
+    checkoutEvents: createCheckoutEvents(config),
 
     getEpoch(): number {
       return epoch
@@ -264,31 +194,15 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       return true
     },
 
-    assertActive(signal?: AbortSignal): void {
+    assertActive(signal, expectedEpoch, requestId): void {
       if (destroyed) {
-        throw createAbortedError('client_destroyed', 'AppActor client has been destroyed.')
+        throw createAbortedError(requestId, 'AppActor client has been destroyed.')
       }
-      if (signal?.aborted) {
-        throw createAbortedError()
-      }
+      assertStillActive(core, expectedEpoch, signal, requestId)
     },
 
     getCustomerInfoSnapshot(): CustomerInfo | null {
-      return customerInfo ? cloneCustomerInfo(customerInfo) : null
-    },
-
-    hasEntitlement(key: string): boolean {
-      if (!customerInfo) {
-        return false
-      }
-      let effectiveNowMs: number | undefined
-      if (customerInfoFetchedAtMs !== null) {
-        const elapsedMs = getCustomerInfoElapsedMs(monotonicMs(), Date.now())
-        if (elapsedMs !== null) {
-          effectiveNowMs = customerInfoFetchedAtMs + elapsedMs
-        }
-      }
-      return hasEntitlementValue(key, customerInfo, effectiveNowMs)
+      return customerInfo
     },
 
     nextCustomerInfoSeq(): number {
@@ -304,10 +218,14 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return true
       }
       latestCommittedInfoSeq = seq
-      const snapshot = cloneCustomerInfo(next)
-      const changed = customerInfo === null || !isCustomerInfoEqual(customerInfo, snapshot)
+      const switchedAccount = customerInfo !== null && customerInfo.appUserId !== next.appUserId
+      if (switchedAccount) core.pendingCheckout.clear()
+      const changed = customerInfo === null || switchedAccount || !isCustomerInfoEqual(customerInfo, next)
+      if (!changed && customerInfo?.fetchedAt === next.fetchedAt) {
+        return true
+      }
+      const snapshot = createCustomerInfoSnapshot(next)
       customerInfo = snapshot
-      setCustomerInfoAnchor(snapshot)
       if (!changed) {
         return true
       }
@@ -319,7 +237,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
           continue
         }
         try {
-          listener(cloneCustomerInfo(snapshot))
+          listener(snapshot)
         } catch {
           // Isolate subscriber errors so remaining listeners and callers proceed.
         }
@@ -333,8 +251,8 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       }
       latestCommittedInfoSeq = seq
       const hadSnapshot = customerInfo !== null
+      if (config.session === 'backend' && hadSnapshot) core.pendingCheckout.clear()
       customerInfo = null
-      setCustomerInfoAnchor(null)
       if (notify && hadSnapshot) {
         for (const listener of Array.from(listeners)) {
           if (destroyed || requestEpoch !== epoch || seq !== latestCommittedInfoSeq) {
@@ -365,7 +283,8 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
 
     advanceEpoch(): number {
       epoch += 1
-      abortControllers(activeControllers, 'client_epoch_changed')
+      core.pendingCheckout.clear()
+      abortControllers(activeControllers)
       return epoch
     },
 
@@ -381,11 +300,13 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return
       }
       destroyed = true
+      core.checkoutEvents.destroy()
+      core.pendingCheckout.destroy()
+      core.utm.destroy()
       epoch += 1
       customerInfo = null
-      setCustomerInfoAnchor(null)
-      abortControllers(activeControllers, 'client_destroyed')
-      abortControllers(epochAgnosticControllers, 'client_destroyed')
+      abortControllers(activeControllers)
+      abortControllers(epochAgnosticControllers)
       listeners.clear()
     },
   }

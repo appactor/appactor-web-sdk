@@ -1,4 +1,4 @@
-export { createAppActor } from './client.js'
+export { createAppActor, hasActiveEntitlement } from './client.js'
 export { AppActorError, isAppActorError } from './errors.js'
 export { formatPackagePrice } from './format.js'
 export { readUtmParams } from './utm.js'
@@ -15,21 +15,24 @@ export type {
   BackendCheckoutOptions,
   BackendPortalOptions,
   BackendRedemptionLinkOptions,
+  BrowserCheckoutOptions,
   CheckoutAttempt,
   CheckoutAttemptStatus,
+  CheckoutEvent,
+  CheckoutEventListener,
   CheckoutOptions,
+  CheckoutResult,
+  CheckoutStatusResult,
   CustomerEntitlement,
   CustomerInfo,
   CustomerInfoListener,
   CustomerSubscription,
   DirectAppActorClient,
   DirectAppActorConfig,
-  DirectCheckoutOptions,
   DirectPortalOptions,
   GetOfferingsOptions,
   GuestAppActorClient,
   GuestAppActorConfig,
-  GuestCheckoutOptions,
   GuestRedemptionLinkOptions,
   PortalOptions,
   RedemptionLinkOptions,
@@ -38,5 +41,6 @@ export type {
   WebOffering,
   WebOfferingsResult,
   WebPackage,
+  WebUtmConfig,
   WebUtmParams,
 } from './types.js'
