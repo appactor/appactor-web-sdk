@@ -23,7 +23,9 @@ import {
   validationError,
 } from './validation.js'
 
-type SessionResponse = Pick<HttpResponse<unknown>, 'data' | 'requestId' | 'epoch'>
+type SessionResponse = Pick<HttpResponse<unknown>, 'data' | 'requestId' | 'epoch'> & {
+  mode?: 'account' | 'guest'
+}
 
 async function requestCheckout(
   core: ClientCore,
@@ -61,10 +63,10 @@ async function requestCheckout(
       if (mode !== undefined && mode !== 'account' && mode !== 'guest') {
         throw validationError("mode must be 'account' or 'guest'.")
       }
-      return await requestBackendJson(
+      const response = await requestBackendJson(
         core,
         requestEpoch,
-        mode === 'guest' ? 0 : core.nextCustomerInfoSeq(),
+        mode === 'guest' ? null : core.nextCustomerInfoSeq(),
         {
           url: `${core.config.basePath}/checkout`,
           method: 'POST',
@@ -72,8 +74,9 @@ async function requestCheckout(
           body: { ...body, mode, ...embedded },
           signal: opts.signal,
         },
-        mode !== 'guest',
+        embedded ? opts.signal : undefined,
       )
+      return { ...response, mode: mode ?? 'account' }
     }
     if (opts.mode !== undefined) {
       throw validationError("mode is only supported in session: 'backend'.")
@@ -106,7 +109,7 @@ function readSession(core: ClientCore, res: SessionResponse, signal?: AbortSigna
   const { attemptId, reused = false } = data
   const sessionId = data.checkoutSessionId ?? data.sessionId
   function record() {
-    core.pendingCheckout.set(attemptId)
+    core.pendingCheckout.set(attemptId, res.mode)
     if (!reused) core.checkoutEvents.started(attemptId, sessionId)
   }
   return { data, requestId, attemptId, reused, sessionId, record }

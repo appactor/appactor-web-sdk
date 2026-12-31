@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from 'bun:test'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import {
-  createAppActor, type CheckoutEvent, type EmbeddedCheckoutHandle, type StripeLike, type WebPackage,
+  AppActorError, createAppActor, type CheckoutEvent, type EmbeddedCheckoutHandle, type StripeLike, type WebPackage,
 } from '../src/index.js'
 import { createInternalAppActor } from '../src/internal/client.js'
 
@@ -174,25 +174,29 @@ test('StrictMode remount waits for late initialization and async destruction acr
   await second.destroy()
 })
 
-for (const change of ['logout', 'account switch'] as const) {
-  test(`backend ${change} destroys the mounted checkout and invalidates its handle`, async () => {
+const alice = {
+  appUserId: 'alice', environment: 'sandbox', accessStatus: 'active',
+  fetchedAt: '2026-12-31T12:00:00Z', entitlements: [], subscriptions: [],
+} as const
+
+for (const [change, mode] of [
+  ['logout', undefined], ['logout', 'account'], ['logout', 'guest'],
+  ['account switch', 'account'], ['account switch', 'guest'],
+] as const) {
+  test(`backend ${change} ${mode === 'guest' ? 'preserves' : 'destroys'} a ${mode ?? 'default account'} checkout`, async () => {
     browser()
     const checkout = instance()
-    const initialCustomerInfo = {
-      appUserId: 'alice', environment: 'sandbox', accessStatus: 'active',
-      fetchedAt: '2026-12-31T12:00:00Z', entitlements: [], subscriptions: [],
-    } as const
     const client = createAppActor({
-      ...base, session: 'backend', initialCustomerInfo,
+      ...base, session: 'backend', initialCustomerInfo: mode === undefined ? null : alice,
       async fetch(url) {
         if (url.endsWith('/checkout')) return Response.json(session)
         return change === 'logout'
           ? Response.json({ code: 'AUTH_REQUIRED' }, { status: 401 })
-          : Response.json({ ...initialCustomerInfo, appUserId: 'bob' })
+          : Response.json({ ...alice, appUserId: 'bob' })
       },
     })
     const handle = client.mountCheckout(pkg, {
-      returnUrl, container: '#pay', stripe: { initEmbeddedCheckout: async () => checkout },
+      returnUrl, mode, container: '#pay', stripe: { initEmbeddedCheckout: async () => checkout },
     })
     await handle.ready
     expect(checkout.mount).toHaveBeenCalledTimes(1)
@@ -203,11 +207,32 @@ for (const change of ['logout', 'account switch'] as const) {
       expect((await client.getCustomerInfo()).appUserId).toBe('bob')
       expect(client.getCustomerInfoSnapshot()?.appUserId).toBe('bob')
     }
-    expect(checkout.destroy).toHaveBeenCalledTimes(1)
-    expect(client.getPendingCheckoutAttemptId()).toBeNull()
-    await expect(handle.mount('#pay')).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(backend().getPendingCheckoutAttemptId()).toBe(mode === 'guest' ? ready.attemptId : null)
+    if (mode === 'guest') {
+      expect(checkout.destroy).not.toHaveBeenCalled()
+      await handle.unmount()
+      await handle.mount('#pay')
+      expect(checkout.mount).toHaveBeenCalledTimes(2)
+      await handle.destroy()
+    } else {
+      expect(checkout.destroy).toHaveBeenCalledTimes(1)
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      await expect(handle.mount('#pay')).rejects.toMatchObject({ code: 'ABORTED' })
+    }
   })
 }
+
+test('a 401 creating the embedded session reaches ready with the server request ID', async () => {
+  browser()
+  const client = createAppActor({
+    ...base, session: 'backend', initialCustomerInfo: alice,
+    fetch: async () => Response.json({ code: 'AUTH_REQUIRED', requestId: 'req_mount' }, { status: 401 }),
+  })
+  const handle = client.mountCheckout(pkg, { returnUrl })
+  await expect(handle.ready).rejects.toBeInstanceOf(AppActorError)
+  await expect(handle.ready).rejects.toMatchObject({ code: 'AUTH_REQUIRED', status: 401, requestId: 'req_mount' })
+  expect(client.getCustomerInfoSnapshot()).toBeNull()
+})
 
 test('a second mount cannot replace a connected checkout or start another session', async () => {
   browser()
@@ -256,15 +281,38 @@ test('a container detached after ready is reclaimed before the next session requ
   await second.destroy()
 })
 
-test('orphaned containers release Stripe and abort signals cancel in-flight requests', async () => {
+test('a container detached during setup releases Stripe before a queued replacement starts', async () => {
   const { target } = browser()
-  const checkout = instance()
-  const handle = backend().mountCheckout(pkg, {
-    returnUrl, container: '#pay', stripe: { async initEmbeddedCheckout() { target.isConnected = false; return checkout } },
+  const started = deferred(), init = deferred()
+  const checkout = instance(), replacement = instance()
+  const first = backend().mountCheckout(pkg, {
+    returnUrl, container: '#pay', stripe: {
+      async initEmbeddedCheckout() { started.resolve(); await init.promise; return checkout },
+    },
   })
-  await expect(handle.ready).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  await started.promise
+  target.isConnected = false
+  const container = { isConnected: true } as HTMLElement
+  const second = backend().mountCheckout(pkg, {
+    returnUrl, container, stripe: {
+      async initEmbeddedCheckout() {
+        expect(checkout.destroy).toHaveBeenCalledTimes(1)
+        return replacement
+      },
+    },
+  })
+  init.resolve()
+  await expect(first.ready).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  await second.ready
   expect(checkout.mount).not.toHaveBeenCalled()
+  expect(replacement.mount).toHaveBeenCalledWith(container)
+  await first.destroy()
   expect(checkout.destroy).toHaveBeenCalledTimes(1)
+  await second.destroy()
+})
+
+test('abort signals cancel in-flight requests', async () => {
+  browser()
   const controller = new AbortController()
   const started = deferred()
   let signal: AbortSignal | null | undefined

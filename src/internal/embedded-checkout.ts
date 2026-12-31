@@ -45,10 +45,11 @@ export function mountCheckout(
 ): EmbeddedCheckoutHandle {
   const controller = new AbortController()
   const { signal } = controller
-  const untrack = core.trackCheckoutController(controller)
   const external = opts?.signal
   const onComplete = opts?.onComplete
   const options = { ...opts, signal }
+  const mode = core.config.session === 'guest' || options.mode === 'guest' ? 'guest' : 'account'
+  const untrack = core.trackCheckoutController(controller, mode)
   let checkout: Checkout | undefined
   let mounted: HTMLElement | undefined
   let secret: string | undefined
@@ -149,10 +150,18 @@ export function mountCheckout(
       },
       onComplete: () => complete(result.attemptId).catch(() => {}),
     })
-    reclaimActive = reclaim
-    core.assertActive(signal)
-    if (options.container !== undefined) await attach(options.container)
-    return result
+    try {
+      core.assertActive(signal)
+      if (options.container !== undefined) await attach(options.container)
+      reclaimActive = reclaim
+      return result
+    } catch (err) {
+      // Preserve the setup error in raceAbort and finish destruction in this queue turn.
+      const error = safeError(err)
+      controller.abort(error)
+      await releaseOnce().catch(() => {})
+      throw error
+    }
   }
 
   signal.addEventListener('abort', cleanup, { once: true })

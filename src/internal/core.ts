@@ -83,11 +83,11 @@ export interface ClientCore {
   getCustomerInfoSnapshot(): CustomerInfo | null
   nextCustomerInfoSeq(): number
   commitCustomerInfo(info: CustomerInfo, requestEpoch: number, seq: number): boolean
-  clearCustomerInfo(requestEpoch: number, seq: number, notify?: boolean): boolean
+  clearCustomerInfo(requestEpoch: number, seq: number, notify?: boolean, failingCheckout?: AbortSignal): boolean
   onCustomerInfoChanged(listener: CustomerInfoListener): () => void
   advanceEpoch(): number
   trackAbortController(controller: AbortController): () => void
-  trackCheckoutController(controller: AbortController): () => void
+  trackCheckoutController(controller: AbortController, mode: 'account' | 'guest'): () => void
   destroy(): void
 }
 
@@ -104,24 +104,24 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     ? createCustomerInfoSnapshot(config.initialCustomerInfo)
     : null
   const activeControllers = new Set<AbortController>()
-  const checkoutControllers = new Set<AbortController>()
+  const accountCheckoutControllers = new Set<AbortController>()
   const epochAgnosticControllers = new Set<AbortController>()
   const listeners = new Set<CustomerInfoListener>()
 
-  const abortControllers = (set: Set<AbortController>) => {
+  const abortControllers = (set: Set<AbortController>, except?: AbortSignal) => {
     const controllers = Array.from(set)
-    set.clear()
     const abortError = createAbortedError()
     for (const controller of controllers) {
+      if (controller.signal === except) continue
+      set.delete(controller)
       controller.abort(abortError)
     }
   }
 
-  // Backend identity changes invalidate checkout handles without invalidating
-  // the CustomerInfo request that detected the change.
-  const resetCheckouts = () => {
-    core.pendingCheckout.clear()
-    abortControllers(checkoutControllers)
+  const resetAccountCheckouts = (failingCheckout?: AbortSignal) => {
+    core.pendingCheckout.clearAccount()
+    // Let the failing setup reject ready with its own server error and clean itself up.
+    abortControllers(accountCheckoutControllers, failingCheckout)
   }
 
   const http = createHttpTransport({
@@ -229,7 +229,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       latestCommittedInfoSeq = seq
       const switchedAccount = customerInfo !== null && customerInfo.appUserId !== next.appUserId
       if (switchedAccount) {
-        if (config.session === 'backend') resetCheckouts()
+        if (config.session === 'backend') resetAccountCheckouts()
         else core.pendingCheckout.clear()
       }
       const changed = customerInfo === null || switchedAccount || !isCustomerInfoEqual(customerInfo, next)
@@ -257,13 +257,13 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       return true
     },
 
-    clearCustomerInfo(requestEpoch: number, seq: number, notify = false): boolean {
+    clearCustomerInfo(requestEpoch: number, seq: number, notify = false, failingCheckout?: AbortSignal): boolean {
       if (destroyed || requestEpoch !== epoch || seq <= latestCommittedInfoSeq) {
         return false
       }
       latestCommittedInfoSeq = seq
       const hadSnapshot = customerInfo !== null
-      if (config.session === 'backend' && hadSnapshot) resetCheckouts()
+      if (config.session === 'backend') resetAccountCheckouts(failingCheckout)
       customerInfo = null
       if (notify && hadSnapshot) {
         for (const listener of Array.from(listeners)) {
@@ -295,7 +295,8 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
 
     advanceEpoch(): number {
       epoch += 1
-      resetCheckouts()
+      core.pendingCheckout.clear()
+      abortControllers(accountCheckoutControllers)
       abortControllers(activeControllers)
       return epoch
     },
@@ -307,10 +308,12 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       }
     },
 
-    trackCheckoutController(controller: AbortController): () => void {
-      checkoutControllers.add(controller)
+    trackCheckoutController(controller, mode): () => void {
+      // Guests follow the client lifetime, independent of backend account changes.
+      if (mode === 'guest') return core.trackAbortController(controller)
+      accountCheckoutControllers.add(controller)
       return () => {
-        checkoutControllers.delete(controller)
+        accountCheckoutControllers.delete(controller)
       }
     },
 
@@ -324,7 +327,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       core.utm.destroy()
       epoch += 1
       customerInfo = null
-      abortControllers(checkoutControllers)
+      abortControllers(accountCheckoutControllers)
       abortControllers(activeControllers)
       abortControllers(epochAgnosticControllers)
       listeners.clear()

@@ -109,7 +109,7 @@ export interface HttpTransport {
 export async function requestBackendJson<T>(
   core: ClientCore,
   requestEpoch: number,
-  requestSeq: number,
+  requestSeq: number | null,
   options: {
     url: string
     method: 'GET' | 'POST'
@@ -117,7 +117,7 @@ export async function requestBackendJson<T>(
     body?: unknown
     signal?: AbortSignal
   },
-  clearOnAuthRequired = true,
+  creatingCheckout?: AbortSignal,
 ): Promise<HttpResponse<T>> {
   try {
     return await core.http.requestJson<T>({
@@ -126,8 +126,8 @@ export async function requestBackendJson<T>(
       csrf: true,
     })
   } catch (err) {
-    if (clearOnAuthRequired && isAppActorError(err) && authRequiredResponses.has(err)) {
-      core.clearCustomerInfo(requestEpoch, requestSeq, true)
+    if (requestSeq !== null && isAppActorError(err) && authRequiredResponses.has(err)) {
+      core.clearCustomerInfo(requestEpoch, requestSeq, true, creatingCheckout)
     }
     throw err
   }

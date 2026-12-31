@@ -72,49 +72,68 @@ export function createCheckoutHistory(config: NormalizedConfig) {
 
 export function createPendingCheckout(config: NormalizedConfig) {
   const key = `appactor:pending:${storageScope(config)}`
-  let memory: string | null = null
+  type Entry = { id: string; mode?: 'account' | 'guest' }
+  let memory: Entry | null = null
   let memoryOnly = false
 
-  function get(): string | null {
+  function decode(value: string | null): Entry | null {
+    // Older backend entries contain just the ID and default to account ownership.
+    if (value === null) return null
+    if (config.session === 'backend' && value.includes(':')) {
+      const separator = value.indexOf(':')
+      const mode = value.slice(0, separator)
+      const id = value.slice(separator + 1)
+      return (mode === 'account' || mode === 'guest') && isPendingAttemptId(id) ? { id, mode } : null
+    }
+    return isPendingAttemptId(value) ? { id: value } : null
+  }
+
+  function read(): Entry | null {
     if (memoryOnly) return memory
     try {
       const storage = getSessionStorageSafe()
-      if (storage) {
-        const value = storage.getItem(key)
-        memory = isPendingAttemptId(value) ? value : null
-      }
+      if (storage) memory = decode(storage.getItem(key))
     } catch {
       // Keep the most recent ID if access was revoked.
     }
     return memory
   }
 
+  function clearMatching(matches: (entry: Entry | null) => boolean) {
+    // A memory-only checkout may shadow a different persisted checkout after a failed write.
+    const clearMemory = matches(read())
+    if (clearMemory) {
+      memory = null
+      memoryOnly = true
+    }
+    try {
+      const storage = getSessionStorageSafe()
+      if (!storage || !matches(decode(storage.getItem(key)))) return
+      storage.removeItem(key)
+      if (clearMemory) memoryOnly = false
+    } catch {
+    }
+  }
+
   return {
-    get,
-    set(id: string) {
-      memory = id
+    get: () => read()?.id ?? null,
+    set(id: string, mode?: Entry['mode']) {
+      memory = { id, mode }
+      const value = mode ? `${mode}:${id}` : id
       memoryOnly = true
       try {
         const storage = getSessionStorageSafe()
-        storage?.setItem(key, id)
+        storage?.setItem(key, value)
         // A failed write must not let an older persisted ID override this checkout.
-        memoryOnly = storage?.getItem(key) !== id
+        memoryOnly = storage?.getItem(key) !== value
       } catch {
       }
     },
     clear(expectedId?: string) {
-      if (expectedId !== undefined && get() !== expectedId) return
-      memory = null
-      memoryOnly = true
-      try {
-        const storage = getSessionStorageSafe()
-        if (!storage) return
-        // A memory-only checkout may shadow an older ID after a failed write.
-        if (expectedId !== undefined && storage.getItem(key) !== expectedId) return
-        storage.removeItem(key)
-        memoryOnly = false
-      } catch {
-      }
+      clearMatching(entry => expectedId === undefined || entry?.id === expectedId)
+    },
+    clearAccount() {
+      clearMatching(entry => entry?.mode !== 'guest')
     },
     destroy() {
       // A remount or redirect must still be able to recover the tab's checkout.

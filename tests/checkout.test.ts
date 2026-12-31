@@ -665,11 +665,11 @@ describe('backend pending checkout ownership', () => {
   const attempt = makeAttempt('claimable')
   const checkout = { attemptId: attempt.attemptId, url: 'https://checkout.stripe.com/pay' }
 
-  for (const mode of ['guest', 'account'] as const) {
-    test(`getCustomerInfo() 401 ${mode === 'guest' ? 'preserves a guest' : 'clears a signed-in account'} checkout`, async () => {
+  for (const [mode, cached] of [['guest', false], ['guest', true], ['account', true], [undefined, false]] as const) {
+    test(`401 during ${mode ?? 'default account'} checkout with ${cached ? 'cached' : 'no'} CustomerInfo`, async () => {
       const client = createAppActor({
         ...config,
-        initialCustomerInfo: mode === 'account' ? makeCustomerInfo() : null,
+        initialCustomerInfo: cached ? makeCustomerInfo() : null,
         async fetch(url, init) {
           if (url.endsWith('/entitlements')) return jsonResponse({ code: 'AUTH_REQUIRED' }, 401)
           return jsonResponse(init?.method === 'POST' ? checkout : attempt)
@@ -678,6 +678,7 @@ describe('backend pending checkout ownership', () => {
       await client.checkout(SAMPLE_PKG, { mode })
       expect(client.getPendingCheckoutAttemptId()).toBe(attempt.attemptId)
       await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED', status: 401 })
+      expect(client.getCustomerInfoSnapshot()).toBeNull()
       if (mode === 'guest') {
         expect((await client.resumeCheckout()).attemptId).toBe(attempt.attemptId)
       } else {
