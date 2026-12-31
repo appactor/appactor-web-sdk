@@ -5,6 +5,7 @@ import { createBillingRuntime, type BillingRuntime } from './billing.js'
 import { createCheckoutEvents } from './checkout-events.js'
 import { createHttpTransport, type HttpTransport } from './http.js'
 import { createPendingCheckout } from './session-storage.js'
+import { createUtmStore } from './utm-storage.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_PLAUSIBLE_TIMESTAMP,
@@ -81,6 +82,7 @@ export interface ClientCore {
   readonly http: HttpTransport
   readonly billing: BillingRuntime
   readonly pendingCheckout: ReturnType<typeof createPendingCheckout>
+  readonly utm: ReturnType<typeof createUtmStore>
   readonly checkoutEvents: ReturnType<typeof createCheckoutEvents>
   getEpoch(): number
   isDestroyed(): boolean
@@ -137,6 +139,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     http,
     billing: undefined as unknown as BillingRuntime,
     pendingCheckout: createPendingCheckout(config),
+    utm: createUtmStore(config),
     checkoutEvents: createCheckoutEvents(config),
 
     getEpoch(): number {
@@ -309,6 +312,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       destroyed = true
       core.checkoutEvents.destroy()
       core.pendingCheckout.destroy()
+      core.utm.destroy()
       epoch += 1
       customerInfo = null
       abortControllers(activeControllers)

@@ -31,10 +31,17 @@ function extractQueryString(rawSearch: string): string | undefined {
   return withoutHash
 }
 
-/** Reads `utm_*` query parameters (trimmed, empty omitted, capped at 200 UTF-16 code units); returns `undefined` if none match. */
+function currentSearch(): string | undefined {
+  try {
+    return globalThis.window?.location?.search
+  } catch {
+    return undefined
+  }
+}
+
+/** Strips controls, trims and caps each UTM value at 200 UTF-16 code units. */
 export function readUtmParams(search?: string): WebUtmParams | undefined {
-  const rawSearch =
-    search ?? (typeof globalThis.window !== 'undefined' ? globalThis.window.location?.search : undefined)
+  const rawSearch = search ?? currentSearch()
   if (typeof rawSearch !== 'string' || rawSearch.length === 0) {
     return undefined
   }
@@ -43,11 +50,17 @@ export function readUtmParams(search?: string): WebUtmParams | undefined {
     return undefined
   }
   const params = new URLSearchParams(query)
+  return collectUtmParams(key => params.getAll(`utm_${key}`))
+}
+
+/** Apply the same allowlist and value limits to URLs and untrusted storage. */
+export function collectUtmParams(values: (key: keyof WebUtmParams) => unknown[]): WebUtmParams | undefined {
   const out: Partial<Record<keyof WebUtmParams, string>> = {}
   let found = false
   for (const key of UTM_KEYS) {
-    for (const candidate of params.getAll(`utm_${key}`)) {
-      const trimmed = candidate.trim()
+    for (const candidate of values(key)) {
+      if (typeof candidate !== 'string') continue
+      const trimmed = candidate.replace(/\p{Cc}/gu, '').trim()
       if (!trimmed) continue
       const truncated = truncateUtf16Safe(trimmed, MAX_UTM_VALUE_LENGTH).trim()
       if (truncated) {
