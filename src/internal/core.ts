@@ -218,7 +218,9 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return true
       }
       latestCommittedInfoSeq = seq
-      const changed = customerInfo === null || !isCustomerInfoEqual(customerInfo, next)
+      const switchedAccount = customerInfo !== null && customerInfo.appUserId !== next.appUserId
+      if (switchedAccount) core.pendingCheckout.clear()
+      const changed = customerInfo === null || switchedAccount || !isCustomerInfoEqual(customerInfo, next)
       if (!changed && customerInfo?.fetchedAt === next.fetchedAt) {
         return true
       }
@@ -248,8 +250,8 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return false
       }
       latestCommittedInfoSeq = seq
-      if (config.session === 'backend') core.pendingCheckout.clear()
       const hadSnapshot = customerInfo !== null
+      if (config.session === 'backend' && hadSnapshot) core.pendingCheckout.clear()
       customerInfo = null
       if (notify && hadSnapshot) {
         for (const listener of Array.from(listeners)) {

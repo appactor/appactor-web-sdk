@@ -70,7 +70,7 @@ export function parseCustomerInfo(
   if (!isPlainObject(raw)) {
     throw validationError('Invalid entitlements response.', requestId)
   }
-  const { environment, accessStatus, fetchedAt, entitlements, subscriptions } = raw
+  const { appUserId, environment, accessStatus, fetchedAt, entitlements, subscriptions } = raw
   if (environment !== expectedEnv) {
     throw new AppActorError({
       code: 'INVALID_ENVIRONMENT',
@@ -86,6 +86,7 @@ export function parseCustomerInfo(
     throw validationError('Invalid entitlements or subscriptions array in response.', requestId)
   }
   return {
+    ...(typeof appUserId === 'string' ? { appUserId } : {}),
     environment: expectedEnv,
     accessStatus,
     fetchedAt: requireNonEmptyString(fetchedAt, 'fetchedAt', requestId),

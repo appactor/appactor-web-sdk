@@ -4,6 +4,7 @@ import type {
   CheckoutOptions,
   CheckoutResult,
   WebPackage,
+  WebUtmParams,
 } from '../types.js'
 import type { ClientCore } from './core.js'
 import { requestBackendJson, type HttpResponse } from './http.js'
@@ -65,7 +66,12 @@ export async function startCheckout(
       ? requireNonEmptyString(rawOpts.locale, 'locale')
       : undefined
   const override = rawOpts?.utm
-  const utm = override === undefined ? core.utm.get() : normalizeUtmParams(override)
+  let utm: WebUtmParams | undefined
+  if (override === undefined) {
+    utm = core.utm.get()
+  } else if (override !== null && core.utm.canSend()) {
+    utm = normalizeUtmParams(override)
+  }
 
   if (core.config.session === 'backend') {
     if (rawOpts?.mode !== undefined && rawOpts.mode !== 'account' && rawOpts.mode !== 'guest') {

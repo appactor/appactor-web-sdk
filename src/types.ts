@@ -54,7 +54,7 @@ export interface WebUtmConfig {
   storage?: 'session' | 'local'
   /** Local storage lifetime in whole days (1..30, default 7). */
   ttlDays?: number
-  /** Checked on every capture and read, including automatic checkout attribution. */
+  /** Checked on capture, read and checkout, including explicit UTM overrides. */
   canCollect?: () => boolean
 }
 
@@ -158,6 +158,7 @@ export interface CustomerSubscription {
 }
 
 export interface CustomerInfo {
+  readonly appUserId?: string
   readonly environment: AppActorEnvironment
   readonly accessStatus: AccessStatus
   readonly fetchedAt: string

@@ -660,6 +660,48 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
   })
 })
 
+describe('backend pending checkout ownership', () => {
+  const config = { publicKey: 'pk_pending', session: 'backend', environment: 'sandbox' } as const
+  const attempt = makeAttempt('claimable')
+  const checkout = { attemptId: attempt.attemptId, url: 'https://checkout.stripe.com/pay' }
+
+  for (const mode of ['guest', 'account'] as const) {
+    test(`getCustomerInfo() 401 ${mode === 'guest' ? 'preserves a guest' : 'clears a signed-in account'} checkout`, async () => {
+      const client = createAppActor({
+        ...config,
+        initialCustomerInfo: mode === 'account' ? makeCustomerInfo() : null,
+        async fetch(url, init) {
+          if (url.endsWith('/entitlements')) return jsonResponse({ code: 'AUTH_REQUIRED' }, 401)
+          return jsonResponse(init?.method === 'POST' ? checkout : attempt)
+        },
+      })
+      await client.checkout(SAMPLE_PKG, { mode })
+      expect(client.getPendingCheckoutAttemptId()).toBe(attempt.attemptId)
+      await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED', status: 401 })
+      if (mode === 'guest') {
+        expect((await client.resumeCheckout()).attemptId).toBe(attempt.attemptId)
+      } else {
+        expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      }
+    })
+  }
+
+  test('only a change of account clears the pending ID on a successful refresh', async () => {
+    let appUserId = 'user_A'
+    const client = createAppActor({
+      ...config,
+      initialCustomerInfo: makeCustomerInfo({ appUserId }),
+      fetch: async url => jsonResponse(url.endsWith('/entitlements') ? makeCustomerInfo({ appUserId }) : checkout),
+    })
+    await client.checkout(SAMPLE_PKG)
+    await client.getCustomerInfo()
+    expect(client.getPendingCheckoutAttemptId()).toBe(attempt.attemptId)
+    appUserId = 'user_B'
+    expect((await client.getCustomerInfo()).appUserId).toBe('user_B')
+    expect(client.getPendingCheckoutAttemptId()).toBeNull()
+  })
+})
+
 describe('onCheckoutEvent()', () => {
   const config = { publicKey: 'pk_events', session: 'backend', environment: 'sandbox' } as const
   const attemptId = 'att_events'
@@ -695,7 +737,7 @@ describe('onCheckoutEvent()', () => {
     const client = createAppActor({
       ...config,
       fetch: async url => jsonResponse(url.endsWith('/entitlements')
-        ? makeCustomerInfo()
+        ? makeCustomerInfo({ appUserId: 'user_private', subscriptions: [] })
         : makeAttempt(status, { attemptId })),
     })
     const events: CheckoutEvent[] = []
@@ -705,6 +747,7 @@ describe('onCheckoutEvent()', () => {
       await client.resumeCheckout(attemptId)
     }
     expect(events.map(event => event.type)).toEqual(['checkout.failed', 'checkout.expired', 'checkout.completed'])
+    expect(JSON.stringify(events)).not.toContain('user_private')
     expect(events.map(event => event.type !== 'checkout.started' && event.status.status))
       .toEqual(['failed', 'expired', 'claimed'])
   })

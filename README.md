@@ -175,7 +175,7 @@ export async function recoverByEmail(email: string) {
 
 Automatic collection is off by default in every mode. Set `utm: true` to capture the current URL at client creation and send the last campaign with checkout. A new campaign replaces all previous fields together. A visit with no usable UTM values preserves the previous campaign.
 
-For consent-based collection, supply `canCollect`. The SDK checks it on capture, read and automatic checkout attribution. Connect the following handler to your consent manager and call `captureUtm()` after client-side route changes.
+For consent-based collection, supply `canCollect`. If it returns `false` or throws, the SDK skips capture and reads and sends no UTM values at checkout, including explicit overrides. Connect the following handler to your consent manager and call `captureUtm()` after client-side route changes.
 
 ```ts
 import { createAppActor } from '@appactor/web'
@@ -202,7 +202,7 @@ export function onRouteChange(url: URL) {
 
 - `captureUtm(input?)` accepts a string, `URL` or `URLSearchParams` and defaults to the current page. `getUtm()` returns the saved campaign or `undefined`. `clearUtm()` removes it even after consent is withdrawn.
 - Storage defaults to `sessionStorage` with per-client memory fallback. For persistence across visits, set `storage: 'local'` inside the UTM config. Local storage uses `ttlDays` of 1–30 whole days (default 7).
-- `checkout(pkg, { utm: { source: 'newsletter' } })` replaces the campaign for one checkout. Explicit values bypass `canCollect`, so check consent before supplying them. Pass `utm: null` to omit attribution for one checkout. Omitting the option or passing `undefined` uses automatic attribution when enabled.
+- `checkout(pkg, { utm: { source: 'newsletter' } })` replaces the entire campaign for one checkout when consent allows. Explicit values work even with automatic collection off. Pass `utm: null` to omit attribution for one checkout. Omitting the option or passing `undefined` uses automatic attribution when enabled.
 
 ## Setup Guides
 

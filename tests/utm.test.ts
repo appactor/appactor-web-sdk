@@ -113,7 +113,7 @@ test('local TTL accepts whole days 1..30, defaults to 7 and expires without rene
   }
 })
 
-test('denied or throwing consent prevents capture, storage access and automatic checkout attachment', async () => {
+test('denied or throwing consent blocks capture, storage access and automatic and manual checkout UTM', async () => {
   const { win, storage, data } = browser('?utm_source=meta')
   let accesses = 0
   Object.defineProperty(win, 'sessionStorage', { get() { accesses++; return storage } })
@@ -132,6 +132,8 @@ test('denied or throwing consent prevents capture, storage access and automatic 
     expect(client.getUtm()).toBeUndefined()
     await client.checkout(pkg)
     expect(bodies.at(-1)).not.toHaveProperty('utm')
+    await client.checkout(pkg, { utm: { source: 'manual' } })
+    expect(bodies.at(-1)).not.toHaveProperty('utm')
   }
   expect(accesses).toBe(before)
   consent = false
@@ -140,6 +142,8 @@ test('denied or throwing consent prevents capture, storage access and automatic 
   expect(data.size).toBe(0)
   consent = true
   expect(client.getUtm()).toBeUndefined()
+  await client.checkout(pkg, { utm: { source: 'manual' } })
+  expect(bodies.at(-1)?.utm).toEqual({ source: 'manual' })
 })
 
 test('manual UTM replaces the full campaign and null suppresses only one checkout', async () => {

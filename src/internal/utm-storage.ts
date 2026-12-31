@@ -1,7 +1,8 @@
 import type { NormalizedConfig } from '../config.js'
 import type { WebUtmParams } from '../types.js'
-import { collectUtmParams, readUtmParams } from '../utm.js'
+import { readUtmParams } from '../utm.js'
 import { storageScope } from './session-storage.js'
+import { collectUtmParams } from './utm-parse.js'
 
 interface Campaign {
   readonly params: WebUtmParams
@@ -28,13 +29,16 @@ export function createUtmStore(config: NormalizedConfig) {
   let state: 'synced' | 'memory' | 'clearing' = 'synced'
   let destroyed = false
 
-  function allowed(): boolean {
-    if (!utm || destroyed) return false
+  function canSend(): boolean {
     try {
-      return !utm.canCollect || utm.canCollect() === true
+      return !utm || !utm.canCollect || utm.canCollect() !== false
     } catch {
       return false
     }
+  }
+
+  function allowed(): boolean {
+    return !!utm && !destroyed && canSend()
   }
 
   function storage(): Storage | undefined {
@@ -103,6 +107,7 @@ export function createUtmStore(config: NormalizedConfig) {
   }
 
   return {
+    canSend,
     capture,
     get: () => allowed() ? current() : undefined,
     clear() {

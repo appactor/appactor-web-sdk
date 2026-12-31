@@ -3,11 +3,12 @@ import type { CheckoutAttempt, CheckoutEvent, CheckoutEventListener, CustomerInf
 import { createCheckoutHistory } from './session-storage.js'
 
 function eventCustomerInfo(info: CustomerInfo): CustomerInfo {
-  if (!info.subscriptions.some(sub => sub.subscriptionId !== null || sub.stripeCustomerId !== null)) {
+  const { appUserId, ...snapshot } = info
+  if (appUserId === undefined && !info.subscriptions.some(sub => sub.subscriptionId !== null || sub.stripeCustomerId !== null)) {
     return info
   }
   return Object.freeze({
-    ...info,
+    ...snapshot,
     subscriptions: Object.freeze(info.subscriptions.map(sub => Object.freeze({
       ...sub, subscriptionId: null, stripeCustomerId: null,
     }))),
