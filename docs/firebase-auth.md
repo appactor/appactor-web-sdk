@@ -4,7 +4,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 
 ## Prerequisites (AppActor Dashboard)
 
-1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**.
+1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**. Use the key as issued and select `environment: 'sandbox' | 'production'` separately.
 2. Connect Stripe separately for **Production** and **Sandbox** under the **Stripe** tab.
 3. Sync your Stripe products in **Catalog › Products** and attach at least one **Entitlement** to each product.
 4. Under **Dashboard → App → Stripe policies → Web checkout**, select your **Web offering**, tick **Allowed prices**, and register exact **Allowed redirect URLs** (**Allowed redirect URLs** also gates browser `Origin` checks for `/v1/billing/*` requests).
@@ -14,7 +14,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 - **Algorithm:** `RS256` signed Firebase ID tokens only.
 - **No emulator tokens:** Unsigned or Firebase Auth Emulator tokens are rejected by AppActor verification.
 - **No anonymous users:** `firebase.sign_in_provider !== 'anonymous'` is required. Anonymous Firebase accounts cannot purchase in `direct` mode; route unauthenticated buyers to [`session: 'guest'`](./guest.md).
-- **Token refresh:** Short-lived ID tokens are refreshed automatically through `getToken()`.
+- **Token refresh:** Wait for `auth.authStateReady()` before checking the current user and forward `forceRefresh` to `user.getIdToken(forceRefresh)`.
 - **Fail closed:** A missing token raises `AUTH_REQUIRED`. A failed JWT verification raises `INVALID_IDENTITY_TOKEN`. Neither falls back to `guest`.
 
 ## 1. Configure Identity & Redirect URLs in Dashboard
@@ -38,14 +38,15 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 
 ```ts
 import { getAuth } from 'firebase/auth'
-import { createAppActor, hasActiveEntitlement, isAppActorError } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement } from '@appactor/web'
 
 const auth = getAuth()
 
 const appactor = createAppActor({
-  publicKey: 'pk_sandbox_...', // or pk_live_...
-  environment: 'sandbox',      // 'production' | 'sandbox'
+  publicKey: 'pk_...',
+  environment: 'sandbox',
   session: 'direct',
+  utm: true,
   getToken: async ({ forceRefresh }) => {
     await auth.authStateReady()
     const user = auth.currentUser
@@ -54,86 +55,63 @@ const appactor = createAppActor({
   },
 })
 
-const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  // info is CustomerInfo | null (null when cleared on sign-out or account switch)
-  const isPremium = hasActiveEntitlement(info, 'premium')
-  console.log({ isPremium })
+const unsubscribe = appactor.onCheckoutEvent(event => {
+  if (event.type === 'checkout.pending') {
+    console.log('Payment processing', event.attemptId)
+  }
 })
 ```
 
-> **Note:** Always forward `{ forceRefresh }` to `user.getIdToken(forceRefresh)` so the SDK can refresh stale tokens after a `401`, and await `auth.authStateReady()` so initial session hydration completes before returning `null`.
+The SDK can call `getToken({ forceRefresh: true })` once after an identity challenge. An `INVALID_API_KEY` error means you should check the Web app key. It does not trigger token refresh.
+
+The example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or supply `utm: { canCollect: () => hasConsent() }` with your consent callback. Use `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
 
 ## 3. Checkout, Return Page, Entitlements & Portal
 
+Call `startCheckout()` from your buy button and `handleCheckoutReturn()` on the pricing page after Stripe redirects back. The SDK saves the pending ID for this tab. If you recovered an ID separately, you can also call `appactor.resumeCheckout(attemptId)`.
+
 ```ts
-import { readUtmParams } from '@appactor/web'
-
-// 1. Bind checkout initiation to an explicit user action (e.g., buy button click).
-async function startCheckout() {
-  try {
-    const { currentOffering } = await appactor.getOfferings()
-    const pkg = currentOffering?.packages[0]
-    if (!pkg) return
-    const { attemptId, url } = await appactor.checkout(pkg, {
-      successUrl: `${window.location.origin}/pricing?checkout=return`,
-      cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
-      utm: readUtmParams(),
-    })
-    try {
-      sessionStorage.setItem('last_attempt_id', attemptId)
-    } catch {
-      // ignore blocked storage
-    }
-    window.location.assign(url)
-  } catch (err) {
-    if (isAppActorError(err) && (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_IDENTITY_TOKEN')) {
-      // Prompt the user to sign in with a non-anonymous provider.
-    }
-  }
+export async function startCheckout() {
+  const { currentOffering } = await appactor.getOfferings()
+  const pkg = currentOffering?.packages[0]
+  if (!pkg) return
+  const { attemptId, url, reused } = await appactor.checkout(pkg, {
+    successUrl: `${window.location.origin}/pricing?checkout=return`,
+    cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
+  })
+  if (reused) console.log('Continuing an existing checkout', attemptId)
+  window.location.assign(url)
 }
 
-// 2. Run separately on page load when returning from Stripe (/pricing?checkout=return).
-async function handleCheckoutReturn() {
-  const params = new URLSearchParams(window.location.search)
-  if (params.get('checkout') !== 'return') return
-  let attemptId: string | null = null
-  try {
-    attemptId = sessionStorage.getItem('last_attempt_id')
-  } catch {
-    // ignore blocked storage
+export async function handleCheckoutReturn() {
+  if (new URLSearchParams(window.location.search).get('checkout') !== 'return') return
+  if (!appactor.getPendingCheckoutAttemptId()) return
+  const attempt = await appactor.resumeCheckout()
+  if (attempt.status === 'claimed' && attempt.customerInfo) {
+    const info = attempt.customerInfo
+    console.log('Premium access', hasActiveEntitlement(info, 'premium'))
   }
-  if (!attemptId) return
-
-  const attempt = await appactor.resumeCheckout(attemptId)
-  if (attempt.status === 'claimed') {
-    try {
-      sessionStorage.removeItem('last_attempt_id')
-    } catch {
-      // ignore blocked storage
-    }
-    const info = await appactor.getCustomerInfo()
-    if (hasActiveEntitlement(info, 'premium')) {
-      const { url: portalUrl } = await appactor.createPortalSession({
-        returnUrl: `${window.location.origin}/account`,
-      })
-      console.log(portalUrl)
-    }
-  }
+  return attempt
 }
 
-if (new URLSearchParams(window.location.search).get('checkout') === 'return') {
-  void handleCheckoutReturn()
+// Call from the Manage billing button.
+export async function manageBilling() {
+  const { url } = await appactor.createPortalSession({
+    returnUrl: `${window.location.origin}/account`,
+  })
+  window.location.assign(url)
 }
-buyButton.addEventListener('click', () => {
-  void startCheckout()
-})
 ```
+
+A claimed checkout already attempts to refresh customer info. If `customerInfo` is missing, offer a retry to fetch access. Handle [SDK errors](../README.md#error-handling) with `isAppActorError(err)` and `err.code`. The server identifier is nullable (`requestId: string | null`).
 
 ## 4. Sign-Out & Cleanup
 
 ```ts
-unsubscribe()
-appactor.destroy()
+export function disposeBilling() {
+  unsubscribe()
+  appactor.destroy()
+}
 ```
 
 See also: [README](../README.md) · [Guest Checkout](./guest.md) · [Supabase Auth](./supabase-auth.md) · [Clerk](./clerk.md) · [Custom OIDC](./custom-oidc.md)

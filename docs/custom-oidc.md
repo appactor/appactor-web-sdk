@@ -4,7 +4,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 
 ## Prerequisites (AppActor Dashboard)
 
-1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**.
+1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**. Use the key as issued and select `environment: 'sandbox' | 'production'` separately.
 2. Connect Stripe separately for **Production** and **Sandbox** under the **Stripe** tab.
 3. Sync your Stripe products in **Catalog › Products** and attach at least one **Entitlement** to each product.
 4. Under **Dashboard → App → Stripe policies → Web checkout**, select your **Web offering**, tick **Allowed prices**, and register exact **Allowed redirect URLs** (**Allowed redirect URLs** also gates browser `Origin` checks for `/v1/billing/*` requests).
@@ -25,7 +25,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 | --- | --- | --- | --- | --- |
 | **Auth0** | `https://YOUR_TENANT.us.auth0.com/` (keep trailing slash) | `https://YOUR_TENANT.us.auth0.com/.well-known/jwks.json` | Your API identifier (e.g. `https://api.example.com`) or client ID | Access tokens for a custom API are standard `RS256` JWTs with the API identifier in `aud`. |
 | **Microsoft Entra ID** | `https://login.microsoftonline.com/<TENANT_ID>/v2.0` | `https://login.microsoftonline.com/<TENANT_ID>/discovery/v2.0/keys` | Your Application (client) ID or API URI | For multi-tenant apps, verify the tenant-specific `iss` matches your configured issuer and enable multi-tenant mode if applicable. |
-| **AWS Cognito** | `https://cognito-idp.<REGION>.amazonaws.com/<USER_POOL_ID>` (no trailing slash) | `https://cognito-idp.<REGION>.amazonaws.com/<USER_POOL_ID>/.well-known/jwks.json` | App client ID (for ID tokens) | Cognito access tokens place the app client ID in `client_id` rather than `aud`; pass the **ID token** (or a token carrying `aud`) to `getToken()`. |
+| **AWS Cognito** | `https://cognito-idp.<REGION>.amazonaws.com/<USER_POOL_ID>` (no trailing slash) | `https://cognito-idp.<REGION>.amazonaws.com/<USER_POOL_ID>/.well-known/jwks.json` | App client ID (for ID tokens) | Cognito access tokens place the app client ID in `client_id` rather than `aud`; pass the **ID token** (or a token carrying `aud`) from `getToken({ forceRefresh })`. |
 | **Generic OIDC** | Exact HTTPS `issuer` from `/.well-known/openid-configuration` | Exact HTTPS `jwks_uri` from discovery metadata | Expected `aud` claim value(s) | Ensure tokens are signed with `RS256` or `ES256` and include `sub`, `exp`, and `iat`. |
 
 ## 1. Configure Identity & Redirect URLs in Dashboard
@@ -39,12 +39,16 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 ## 2. Initialize `@appactor/web`
 
 ```ts
-import { createAppActor, hasActiveEntitlement, isAppActorError, readUtmParams } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement } from '@appactor/web'
+
+// Implement this adapter with your provider's authenticated session.
+declare function getCurrentOidcJwt(options: { forceRefresh: boolean }): Promise<string | null>
 
 const appactor = createAppActor({
-  publicKey: 'pk_sandbox_...', // or pk_live_...
-  environment: 'sandbox',      // 'production' | 'sandbox'
+  publicKey: 'pk_...',
+  environment: 'sandbox',
   session: 'direct',
+  utm: true,
   getToken: async ({ forceRefresh }) => {
     // Return your current RS256/ES256 JWT (or null when signed out).
     // Force a fresh token from your OIDC provider when `forceRefresh` is true.
@@ -52,76 +56,63 @@ const appactor = createAppActor({
   },
 })
 
-const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  console.log('premium:', hasActiveEntitlement(info, 'premium'))
-})
-
-// 1. Bind checkout initiation to an explicit user action (e.g., buy button click).
-async function startCheckout() {
-  try {
-    const { currentOffering } = await appactor.getOfferings()
-    const pkg = currentOffering?.packages[0]
-    if (!pkg) return
-    const { attemptId, url } = await appactor.checkout(pkg, {
-      successUrl: `${window.location.origin}/pricing?checkout=return`,
-      cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
-      utm: readUtmParams(),
-    })
-    try {
-      sessionStorage.setItem('last_attempt_id', attemptId)
-    } catch {
-      // ignore blocked storage
-    }
-    window.location.assign(url)
-  } catch (err) {
-    if (isAppActorError(err) && (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_IDENTITY_TOKEN')) {
-      // Redirect the user to your OIDC sign-in flow.
-    }
+const unsubscribe = appactor.onCheckoutEvent(event => {
+  if (event.type === 'checkout.pending') {
+    console.log('Payment processing', event.attemptId)
   }
-}
-
-// 2. Run separately on page load when returning from Stripe (/pricing?checkout=return).
-async function handleCheckoutReturn() {
-  const params = new URLSearchParams(window.location.search)
-  if (params.get('checkout') !== 'return') return
-  let attemptId: string | null = null
-  try {
-    attemptId = sessionStorage.getItem('last_attempt_id')
-  } catch {
-    // ignore blocked storage
-  }
-  if (!attemptId) return
-
-  const attempt = await appactor.resumeCheckout(attemptId)
-  if (attempt.status === 'claimed') {
-    try {
-      sessionStorage.removeItem('last_attempt_id')
-    } catch {
-      // ignore blocked storage
-    }
-    const info = await appactor.getCustomerInfo()
-    if (hasActiveEntitlement(info, 'premium')) {
-      const { url: portalUrl } = await appactor.createPortalSession({
-        returnUrl: `${window.location.origin}/account`,
-      })
-      console.log(portalUrl)
-    }
-  }
-}
-
-if (new URLSearchParams(window.location.search).get('checkout') === 'return') {
-  void handleCheckoutReturn()
-}
-buyButton.addEventListener('click', () => {
-  void startCheckout()
 })
 ```
 
-## 3. Sign-Out & Cleanup
+The SDK can call `getToken({ forceRefresh: true })` once after an identity challenge. An `INVALID_API_KEY` error means you should check the Web app key. It does not trigger token refresh.
+
+The example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or supply `utm: { canCollect: () => hasConsent() }` with your consent callback. Use `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
+
+## 3. Checkout, Return Page, Entitlements & Portal
+
+Call `startCheckout()` from your buy button and `handleCheckoutReturn()` on the pricing page after Stripe redirects back. The SDK saves the pending ID for this tab. If you recovered an ID separately, you can also call `appactor.resumeCheckout(attemptId)`.
 
 ```ts
-unsubscribe()
-appactor.destroy()
+export async function startCheckout() {
+  const { currentOffering } = await appactor.getOfferings()
+  const pkg = currentOffering?.packages[0]
+  if (!pkg) return
+  const { attemptId, url, reused } = await appactor.checkout(pkg, {
+    successUrl: `${window.location.origin}/pricing?checkout=return`,
+    cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
+  })
+  if (reused) console.log('Continuing an existing checkout', attemptId)
+  window.location.assign(url)
+}
+
+export async function handleCheckoutReturn() {
+  if (new URLSearchParams(window.location.search).get('checkout') !== 'return') return
+  if (!appactor.getPendingCheckoutAttemptId()) return
+  const attempt = await appactor.resumeCheckout()
+  if (attempt.status === 'claimed' && attempt.customerInfo) {
+    const info = attempt.customerInfo
+    console.log('Premium access', hasActiveEntitlement(info, 'premium'))
+  }
+  return attempt
+}
+
+// Call from the Manage billing button.
+export async function manageBilling() {
+  const { url } = await appactor.createPortalSession({
+    returnUrl: `${window.location.origin}/account`,
+  })
+  window.location.assign(url)
+}
+```
+
+A claimed checkout already attempts to refresh customer info. If `customerInfo` is missing, offer a retry to fetch access. Handle [SDK errors](../README.md#error-handling) with `isAppActorError(err)` and `err.code`. The server identifier is nullable (`requestId: string | null`).
+
+## 4. Sign-Out & Cleanup
+
+```ts
+export function disposeBilling() {
+  unsubscribe()
+  appactor.destroy()
+}
 ```
 
 See also: [README](../README.md) · [Guest Checkout](./guest.md) · [Firebase Auth](./firebase-auth.md) · [Supabase Auth](./supabase-auth.md) · [Clerk](./clerk.md) · [Backend BFF](./backend-bff.md)
