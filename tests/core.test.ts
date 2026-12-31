@@ -1,14 +1,14 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { validateConfig } from '../src/config.js'
 import { AppActorError, isAppActorError } from '../src/errors.js'
 import {
   normalizeErrorResponse,
   normalizeThrownError,
 } from '../src/internal/error-utils.js'
-import { createAppActor, readUtmParams } from '../src/index.js'
+import { createAppActor, hasActiveEntitlement, readUtmParams } from '../src/index.js'
 import { createClientCore } from '../src/internal/core.js'
 import { createHttpTransport } from '../src/internal/http.js'
-import type { CustomerInfo } from '../src/types.js'
+import type { AppActorErrorShape, CustomerInfo } from '../src/types.js'
 
 function makeCustomerInfo(overrides: Partial<CustomerInfo> = {}): CustomerInfo {
   return {
@@ -183,14 +183,14 @@ describe('multi-instance isolation', () => {
     clientA.onCustomerInfoChanged((info) => callsA.push(info))
     clientB.onCustomerInfoChanged((info) => callsB.push(info))
 
-    expect(clientA.hasEntitlement('premium')).toBe(true)
-    expect(clientB.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(clientA.getCustomerInfoSnapshot(), 'premium')).toBe(true)
+    expect(hasActiveEntitlement(clientB.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(clientA.getCustomerInfoSnapshot()?.environment).toBe('production')
     expect(clientB.getCustomerInfoSnapshot()?.environment).toBe('sandbox')
 
     clientA.destroy()
     await expect(clientA.getOfferings()).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
-    expect(clientB.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(clientB.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(clientB.getCustomerInfoSnapshot()?.environment).toBe('sandbox')
     expect(callsA).toHaveLength(0)
     expect(callsB).toHaveLength(0)
@@ -287,6 +287,34 @@ describe('AbortSignal, epoch cancellation, and destroy()', () => {
 })
 
 describe('error normalization', () => {
+  test('uses null for missing request IDs and preserves real header or payload IDs', async () => {
+    expectTypeOf<AppActorError['requestId']>().toEqualTypeOf<string | null>()
+    expectTypeOf<AppActorErrorShape['requestId']>().toEqualTypeOf<string | null>()
+    expect(normalizeThrownError(new TypeError('Offline')).toJSON().requestId).toBeNull()
+    expect(normalizeErrorResponse(404, undefined)).toMatchObject({ code: 'NOT_FOUND', requestId: null })
+    expect(normalizeErrorResponse(409, { requestId: 'req_body' }).requestId).toBe('req_body')
+    const headers = new Headers({ 'X-Request-Id': 'req_header' })
+    expect(normalizeErrorResponse(500, { requestId: '' }, headers).requestId).toBe('req_header')
+
+    const client = createAppActor({ publicKey: 'pk_sandbox_test', environment: 'sandbox', session: 'backend' })
+    await expect(client.resumeCheckout('')).rejects.toMatchObject({ code: 'VALIDATION_ERROR', requestId: null })
+    client.destroy()
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'ABORTED', requestId: null })
+  })
+
+  test('maps upstream status codes without losing diagnostics', () => {
+    for (const [status, upstreamCode, code] of [
+      [401, 'AUTH_ERROR', 'INVALID_API_KEY'],
+      [409, 'PRODUCT_NOT_CONFIGURED', 'CONFLICT'],
+      [429, 'RATE_LIMIT_EXCEEDED', 'RATE_LIMITED'],
+      [500, 'INTERNAL_ERROR', 'SERVER_ERROR'],
+      [503, 'TEMPORARY_UNAVAILABLE', 'SERVER_ERROR'],
+    ] as const) {
+      const err = normalizeErrorResponse(status, { error: { code: upstreamCode } })
+      expect(err).toMatchObject({ code, status, retryable: status >= 429, details: { upstreamCode } })
+    }
+  })
+
   test('parses raw API public-key error with stringified JSON details and plain validation text', () => {
     const jsonDetailsErr = normalizeErrorResponse(
       409,
@@ -382,7 +410,7 @@ describe('error normalization', () => {
     expect(detailWins429.details).toEqual({ retryAfterSeconds: 12 })
 
     const gatewayErr = normalizeErrorResponse(503, undefined, new Headers({ 'X-Request-Id': 'req_503' }))
-    expect(gatewayErr.code).toBe('NETWORK_ERROR')
+    expect(gatewayErr.code).toBe('SERVER_ERROR')
     expect(gatewayErr.retryable).toBe(true)
     expect(gatewayErr.requestId).toBe('req_503')
 
@@ -429,8 +457,8 @@ describe('readUtmParams()', () => {
   })
 })
 
-describe('snapshot, listener, and hasEntitlement', () => {
-  test('emits on change, suppresses duplicates, supports unsubscribe, and handles unknown accessStatus', () => {
+describe('snapshot and listener', () => {
+  test('emits on change, suppresses duplicates, and supports unsubscribe', () => {
     const core = createClientCore(
       validateConfig({
         publicKey: 'pk_sandbox_123',
@@ -449,37 +477,16 @@ describe('snapshot, listener, and hasEntitlement', () => {
     expect(core.commitCustomerInfo(makeCustomerInfo({ accessStatus: 'active' }), 0, core.nextCustomerInfoSeq())).toBe(true)
     expect(received).toHaveLength(1)
 
-    const unknown = makeCustomerInfo({ accessStatus: 'unknown', fetchedAt: '2026-12-27T21:16:00.000Z' })
-    expect(core.commitCustomerInfo(unknown, 0, core.nextCustomerInfoSeq())).toBe(true)
-    expect(received).toHaveLength(2)
+    const inactive = makeCustomerInfo({ accessStatus: 'inactive', entitlements: [] })
+    expect(core.commitCustomerInfo(inactive, 0, core.nextCustomerInfoSeq())).toBe(true)
+    expect(received).toEqual([active, inactive])
 
     unsubscribe()
-    const inactive = makeCustomerInfo({ accessStatus: 'inactive', fetchedAt: '2026-12-27T21:17:00.000Z', entitlements: [] })
-    expect(core.commitCustomerInfo(inactive, 0, core.nextCustomerInfoSeq())).toBe(true)
+    expect(core.commitCustomerInfo(active, 0, core.nextCustomerInfoSeq())).toBe(true)
     expect(received).toHaveLength(2)
-
-    const client = createAppActor({
-      publicKey: 'pk_sandbox_123',
-      environment: 'sandbox',
-      session: 'backend',
-      initialCustomerInfo: active,
-    })
-    expect(client.hasEntitlement('premium')).toBe(true)
-    expect(client.hasEntitlement('pro')).toBe(false)
-    expect(client.hasEntitlement('premium', null)).toBe(false)
-    expect(client.hasEntitlement('premium', unknown)).toBe(false)
-    expect(client.hasEntitlement('premium', inactive)).toBe(false)
-    expect(
-      client.hasEntitlement(
-        'premium',
-        makeCustomerInfo({
-          entitlements: [{ ...active.entitlements[0], isActive: false }],
-        }),
-      ),
-    ).toBe(false)
   })
 
-  test('clones CustomerInfo on seed, commit, snapshot, and listener delivery', () => {
+  test('isolates seed and commit inputs and shares one deeply frozen snapshot with readers and listeners', () => {
     const sharedSeed = makeCustomerInfo({ accessStatus: 'active' })
     const clientA = createAppActor({
       publicKey: 'pk_sandbox_a',
@@ -494,19 +501,21 @@ describe('snapshot, listener, and hasEntitlement', () => {
       initialCustomerInfo: sharedSeed,
     })
 
-    sharedSeed.entitlements[0].isActive = false
-    sharedSeed.subscriptions[0].canManage = false
+    Object.assign(sharedSeed.entitlements[0], { isActive: false })
+    Object.assign(sharedSeed.subscriptions[0], { canManage: false })
+    // @ts-expect-error simulate mutation by a JavaScript caller
     sharedSeed.entitlements.push({ ...sharedSeed.entitlements[0], key: 'mutated' })
 
     const snapA = clientA.getCustomerInfoSnapshot()!
-    snapA.entitlements[0].isActive = false
-    snapA.subscriptions[0].canManage = false
-    snapA.entitlements.push({ ...snapA.entitlements[0], key: 'extra' })
+    expect(Object.is(clientA.getCustomerInfoSnapshot(), clientA.getCustomerInfoSnapshot())).toBe(true)
+    expect(snapA).not.toBe(clientB.getCustomerInfoSnapshot())
+    expect(Object.isFrozen(snapA)).toBe(true)
+    expect(() => Object.assign(snapA.entitlements[0], { isActive: false })).toThrow(TypeError)
 
-    expect(clientA.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(clientA.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(clientA.getCustomerInfoSnapshot()!.entitlements).toHaveLength(1)
     expect(clientA.getCustomerInfoSnapshot()!.subscriptions[0].canManage).toBe(true)
-    expect(clientB.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(clientB.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(clientB.getCustomerInfoSnapshot()!.entitlements).toHaveLength(1)
 
     const core = createClientCore(
@@ -517,27 +526,23 @@ describe('snapshot, listener, and hasEntitlement', () => {
       }),
     )
     const listenerSnapshots: Array<CustomerInfo | null> = []
-    core.onCustomerInfoChanged((info) => {
-      if (info) {
-        info.entitlements[0].isActive = false
-        info.subscriptions[0].canManage = false
-      }
-      listenerSnapshots.push(info)
-    })
-    core.onCustomerInfoChanged((info) => {
-      listenerSnapshots.push(info)
-    })
+    core.onCustomerInfoChanged((info) => listenerSnapshots.push(info))
+    core.onCustomerInfoChanged((info) => listenerSnapshots.push(info))
 
     const committed = makeCustomerInfo()
     expect(core.commitCustomerInfo(committed, 0, core.nextCustomerInfoSeq())).toBe(true)
-    committed.entitlements[0].isActive = false
-    committed.subscriptions[0].canManage = false
+    Object.assign(committed.entitlements[0], { isActive: false })
+    Object.assign(committed.subscriptions[0], { canManage: false })
 
-    expect(core.getCustomerInfoSnapshot()!.entitlements[0].isActive).toBe(true)
-    expect(core.getCustomerInfoSnapshot()!.subscriptions[0].canManage).toBe(true)
+    const snapshot = core.getCustomerInfoSnapshot()!
+    for (const value of [snapshot, snapshot.entitlements, ...snapshot.entitlements, snapshot.subscriptions, ...snapshot.subscriptions]) {
+      expect(Object.isFrozen(value)).toBe(true)
+    }
+    expect(snapshot.entitlements[0].isActive).toBe(true)
+    expect(snapshot.subscriptions[0].canManage).toBe(true)
     expect(listenerSnapshots).toHaveLength(2)
-    expect(listenerSnapshots[1]?.entitlements[0].isActive).toBe(true)
-    expect(listenerSnapshots[1]?.subscriptions[0].canManage).toBe(true)
+    expect(listenerSnapshots[0]).toBe(snapshot)
+    expect(listenerSnapshots[1]).toBe(snapshot)
   })
 
   test('isolates throwing onCustomerInfoChanged listeners without rejecting getCustomerInfo()', async () => {
@@ -592,8 +597,11 @@ describe('snapshot, listener, and hasEntitlement', () => {
     })
 
     const firstResult = await client.getCustomerInfo()
+    expect(Object.is(client.getCustomerInfoSnapshot(), client.getCustomerInfoSnapshot())).toBe(true)
     const secondResult = await client.getCustomerInfo()
 
+    expect(secondResult).not.toBe(firstResult)
+    expect(client.getCustomerInfoSnapshot()).toBe(secondResult)
     expect(firstResult.fetchedAt).toBe('2026-12-27T21:15:30.000Z')
     expect(secondResult.fetchedAt).toBe('2026-12-27T21:20:00.000Z')
     expect(client.getCustomerInfoSnapshot()?.fetchedAt).toBe('2026-12-27T21:20:00.000Z')

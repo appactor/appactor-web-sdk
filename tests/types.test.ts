@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import {
   createAppActor,
   readUtmParams,
@@ -7,13 +7,17 @@ import {
   type BackendCheckoutOptions,
   type BackendPortalOptions,
   type BackendRedemptionLinkOptions,
+  type BrowserCheckoutOptions,
+  type CheckoutEvent,
+  type CheckoutEventListener,
   type CheckoutOptions,
+  type CheckoutStatusResult,
+  type CustomerInfo,
   type DirectAppActorClient,
-  type DirectCheckoutOptions,
   type DirectPortalOptions,
   type GuestAppActorClient,
-  type GuestCheckoutOptions,
   type GuestRedemptionLinkOptions,
+  type ResumeCheckoutOptions,
   type WebPackage,
   type WebUtmParams,
 } from '../src/index.js'
@@ -53,6 +57,27 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   void _directSession
   void _guestSession
 
+  const listener: CheckoutEventListener = (event: CheckoutEvent) => {
+    // @ts-expect-error checkout events are readonly
+    event.attemptId = 'changed'
+    // @ts-expect-error credentials are not event metadata
+    void event.guestSecret
+    if (event.type === 'checkout.started') {
+      expectTypeOf(event.reused).toEqualTypeOf<false | undefined>()
+      // @ts-expect-error started events do not carry a poll result
+      void event.status
+    } else {
+      expectTypeOf(event.status).toEqualTypeOf<CheckoutStatusResult>()
+      if (event.type === 'checkout.completed') {
+        expectTypeOf(event.customerInfo).toEqualTypeOf<CustomerInfo | undefined>()
+      }
+    }
+  }
+  expectTypeOf<keyof ResumeCheckoutOptions>().toEqualTypeOf<'signal'>()
+  for (const client of [backend, direct, guest]) {
+    expectTypeOf(client.onCheckoutEvent(listener)).toEqualTypeOf<() => void>()
+  }
+
   // Plain fetch wrapper without Bun/Node `.preconnect` properties compiles cleanly
   const _wrappedFetchClient = createAppActor({
     publicKey: 'pk_sandbox_types',
@@ -71,8 +96,8 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   void guest.onCustomerInfoChanged
   // @ts-expect-error guest client does not expose hasEntitlement
   void guest.hasEntitlement
-  // @ts-expect-error guest client does not expose openCustomerPortal
-  void guest.openCustomerPortal
+  // @ts-expect-error guest client does not expose createPortalSession
+  void guest.createPortalSession
 
   // Direct omits createRedemptionLink and requestRedemptionEmail
   if (false as boolean) {
@@ -81,9 +106,13 @@ function checkCompileTimeTypes(pkg: WebPackage) {
     // @ts-expect-error direct client does not expose requestRedemptionEmail
     void direct.requestRedemptionEmail('a@b.com')
 
-    // Backend omits requestRedemptionEmail
-    // @ts-expect-error backend client does not expose requestRedemptionEmail
     void backend.requestRedemptionEmail('a@b.com')
+    // @ts-expect-error entitlement checks are standalone
+    void backend.hasEntitlement
+    // @ts-expect-error entitlement checks are standalone
+    void direct.hasEntitlement
+    // @ts-expect-error portal has no legacy alias
+    void direct.openCustomerPortal
 
     // Session-discriminated method options
     // @ts-expect-error direct checkout does not accept mode
@@ -93,22 +122,23 @@ function checkCompileTimeTypes(pkg: WebPackage) {
     // @ts-expect-error backend checkout does not accept successUrl
     void backend.checkout(pkg, { successUrl: 'https://x.com' })
     // @ts-expect-error backend portal does not accept returnUrl
-    void backend.openCustomerPortal({ returnUrl: 'https://x.com' })
+    void backend.createPortalSession({ returnUrl: 'https://x.com' })
     // @ts-expect-error backend redemption link does not accept bounceBaseUrl
     void backend.createRedemptionLink('id', { bounceBaseUrl: 'https://x.com' })
   }
 
   const utm: WebUtmParams | undefined = readUtmParams('?utm_source=test')
   const _backendCheckoutOpts: BackendCheckoutOptions = { mode: 'guest', utm }
-  const _directCheckoutOpts: DirectCheckoutOptions = { successUrl: 'https://x.com', utm }
-  const _guestCheckoutOpts: GuestCheckoutOptions = { cancelUrl: 'https://x.com', utm }
+  const browserOpts: BrowserCheckoutOptions = { successUrl: 'https://x.com', cancelUrl: 'https://x.com', utm }
+  if (false as boolean) {
+    void direct.checkout(pkg, browserOpts)
+    void guest.checkout(pkg, browserOpts)
+  }
   const _backendPortalOpts: BackendPortalOptions = { subscriptionId: 'sub_1', locale: 'en-US' }
   const _directPortalOpts: DirectPortalOptions = { returnUrl: 'https://x.com/account' }
   const _backendRedeemOpts: BackendRedemptionLinkOptions = { regenerate: true }
   const _guestRedeemOpts: GuestRedemptionLinkOptions = { bounceBaseUrl: 'https://x.com/redeem' }
   void _backendCheckoutOpts
-  void _directCheckoutOpts
-  void _guestCheckoutOpts
   void _backendPortalOpts
   void _directPortalOpts
   void _backendRedeemOpts
@@ -170,6 +200,21 @@ function checkCompileTimeTypes(pkg: WebPackage) {
 }
 
 describe('discriminated session types', () => {
+  test('exposes readonly results and the server access and store enums', () => {
+    type UrlResult = Promise<{ readonly url: string }>
+    expectTypeOf<ReturnType<BackendAppActorClient['createPortalSession']>>().toEqualTypeOf<UrlResult>()
+    expectTypeOf<ReturnType<DirectAppActorClient['createPortalSession']>>().toEqualTypeOf<UrlResult>()
+    expectTypeOf<ReturnType<BackendAppActorClient['createRedemptionLink']>>().toEqualTypeOf<UrlResult>()
+    expectTypeOf<ReturnType<GuestAppActorClient['createRedemptionLink']>>().toEqualTypeOf<UrlResult>()
+    expectTypeOf<CustomerInfo['accessStatus']>().toEqualTypeOf<'active' | 'inactive'>()
+    type Store = 'stripe' | 'apple' | 'google' | 'promotional'
+    expectTypeOf<CustomerInfo['entitlements'][number]['store']>().toEqualTypeOf<Store>()
+    expectTypeOf<CustomerInfo['subscriptions'][number]['store']>().toEqualTypeOf<Store>()
+    expectTypeOf<CustomerInfo>().toEqualTypeOf<Readonly<CustomerInfo>>()
+    expectTypeOf<WebPackage>().toEqualTypeOf<Readonly<WebPackage>>()
+    expectTypeOf<WebPackage['entitlementKeys']>().toEqualTypeOf<readonly string[]>()
+  })
+
   test('narrows client return types by session mode', () => {
     const samplePkg: WebPackage = {
       offeringKey: 'default',

@@ -239,7 +239,7 @@ describe('HTTP timeout & stale abort requestId', () => {
     ).rejects.toMatchObject({
       code: 'NETWORK_ERROR',
       retryable: true,
-      requestId: 'client_timeout',
+      requestId: null,
     })
 
     const bodyHangCore = createClientCore(
@@ -261,7 +261,7 @@ describe('HTTP timeout & stale abort requestId', () => {
     ).rejects.toMatchObject({
       code: 'NETWORK_ERROR',
       retryable: true,
-      requestId: 'client_timeout',
+      requestId: 'req_body_hang',
     })
   })
 
@@ -293,7 +293,7 @@ describe('HTTP timeout & stale abort requestId', () => {
     })
   })
 
-  test('preserves client_destroyed on mid-body abort when response has no X-Request-Id header', async () => {
+  test('returns a null requestId on mid-body abort when response has no X-Request-Id header', async () => {
     let core!: ReturnType<typeof createClientCore>
     core = createClientCore(
       validateConfig({
@@ -317,7 +317,7 @@ describe('HTTP timeout & stale abort requestId', () => {
     ).rejects.toMatchObject({
       code: 'ABORTED',
       retryable: false,
-      requestId: 'client_destroyed',
+      requestId: null,
     })
   })
 })
@@ -350,6 +350,7 @@ describe('HTTP 408, Retry-After & AppActorError metadata', () => {
       retryable: true,
       requestId: 'req_409',
     })
+    expect(bff409.code).toBe('CONFLICT')
     expect(bff409.retryable).toBe(true)
     expect(bff409.status).toBe(409)
     expect(bff409.details).toEqual({ upstreamCode: 'CHECKOUT_LOCK_BUSY', status: 409 })
@@ -359,7 +360,7 @@ describe('HTTP 408, Retry-After & AppActorError metadata', () => {
       undefined,
       new Headers({ 'Retry-After': '9', 'X-Request-Id': 'req_503_ra' }),
     )
-    expect(status503.code).toBe('NETWORK_ERROR')
+    expect(status503.code).toBe('SERVER_ERROR')
     expect(status503.retryable).toBe(true)
     expect(status503.status).toBe(503)
     expect(status503.retryAfterMs).toBe(9000)

@@ -8,15 +8,17 @@ import {
 import {
   AppActorError,
   createAppActor,
+  hasActiveEntitlement,
   isAppActorError,
   type BackendAppActorClient,
+  type CheckoutEvent,
   type CustomerInfo,
   type DirectAppActorConfig,
   type WebPackage,
 } from '../src/index.js'
 import { DEFAULT_TIMEOUT_MS } from '../src/config.js'
 import { createInternalAppActor } from '../src/internal/client.js'
-import { redactSecretFromError } from '../src/internal/billing.js'
+import { redactSecretFromError } from '../src/internal/shared.js'
 
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const API_BASE = 'https://api.sandbox.appactor.test'
@@ -256,7 +258,174 @@ function installFakeSessionStorage(behavior?: { throwOnAccess?: boolean; throwOn
   }
 }
 
+describe('checkout event history', () => {
+  test('stores only the last 50 IDs per scope and tolerates corrupt history across reloads', async () => {
+    const restoreBrowser = installFakeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    try {
+      const events: string[] = []
+      const mount = (basePath = '/billing') => {
+        const client = createAppActor({
+          session: 'backend', publicKey: PK, environment: 'sandbox', basePath,
+          fetch: async url => Response.json({
+            attemptId: url.split('/').pop(), environment: 'sandbox', offeringKey: 'web', packageKey: 'yearly',
+            status: 'claimable', redemptionEligible: true, retryAfterMs: 0, guestSecret: 'private',
+          }),
+        })
+        client.onCheckoutEvent(event => events.push(event.attemptId))
+        return client
+      }
+      const first = mount()
+      const other = mount()
+      const ids = Array.from({ length: 51 }, (_, i) => `att_${i}`)
+      for (const id of ids) await first.resumeCheckout(id)
+      await other.resumeCheckout('att_50')
+      expect(events).toEqual(ids)
+      const [key] = storage.map.keys()
+      expect(key).toMatch(/^appactor:completed:backend:[0-9a-f]{16}:sandbox$/)
+      expect([...storage.map.values()]).toEqual([JSON.stringify(ids.slice(1))])
+      first.destroy()
+      other.destroy()
+      await mount().resumeCheckout('att_50')
+      expect(events).toHaveLength(51)
+      await mount('/other').resumeCheckout('att_50')
+      expect(events).toHaveLength(52)
+      storage.map.set(key, '{bad json')
+      await mount().resumeCheckout('att_recovered')
+      expect(storage.map.get(key)).toBe('["att_recovered"]')
+    } finally {
+      storage.restore()
+      restoreBrowser()
+    }
+  })
+})
+
+describe('pending checkout storage', () => {
+  test('recovers by backend path across remounts and preserves a newer checkout on completion', async () => {
+    const restoreBrowser = installFakeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    try {
+      const config = {
+        session: 'backend', publicKey: PK, environment: 'sandbox', basePath: '/billing/private',
+      } as const
+      let attemptId = 'att_old'
+      const makeClient = () => createAppActor({
+        ...config,
+        fetch: async () => Response.json({ attemptId, url: 'https://checkout.stripe.com/pay', reused: true }),
+      })
+      const start = makeClient()
+      expect((await start.checkout(SAMPLE_PKG)).reused).toBe(true)
+      start.destroy()
+      expect(start.getPendingCheckoutAttemptId()).toBeNull()
+      expect(createAppActor({ ...config, basePath: '/other' }).getPendingCheckoutAttemptId()).toBeNull()
+
+      const next = makeClient()
+      const returning = createAppActor({
+        ...config,
+        fetch: async (url) => {
+          attemptId = 'att_new'
+          await next.checkout(SAMPLE_PKG)
+          return Response.json({
+            attemptId: url.split('/').pop(), environment: 'sandbox', offeringKey: 'web', packageKey: 'yearly',
+            status: 'failed', redemptionEligible: false, retryAfterMs: 0,
+          })
+        },
+      })
+      expect(returning.getPendingCheckoutAttemptId()).toBe('att_old')
+      expect((await returning.resumeCheckout()).attemptId).toBe('att_old')
+      expect(returning.getPendingCheckoutAttemptId()).toBe('att_new')
+      const [key] = storage.map.keys()
+      expect(key).toMatch(/^appactor:pending:backend:[0-9a-f]{16}:sandbox$/)
+      storage.map.set(key, '../bad')
+      expect(returning.getPendingCheckoutAttemptId()).toBeNull()
+      await expect(returning.resumeCheckout()).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR', message: expect.stringContaining('No pending checkout attemptId'),
+      })
+    } finally {
+      storage.restore()
+      restoreBrowser()
+    }
+  })
+
+  test('SSR keeps pending IDs per instance without reading or writing process-wide storage', async () => {
+    const restore = removeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    try {
+      const config = {
+        session: 'backend', publicKey: PK, environment: 'sandbox',
+        fetch: async () => Response.json({ attemptId: 'att_ssr', url: 'https://checkout.stripe.com/pay' }),
+      } as const
+      const client = createAppActor(config)
+      await client.checkout(SAMPLE_PKG)
+      expect(client.getPendingCheckoutAttemptId()).toBe('att_ssr')
+      expect(createAppActor(config).getPendingCheckoutAttemptId()).toBeNull()
+      client.destroy()
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      expect(storage.getReads()).toBe(0)
+      expect(storage.getWrites()).toBe(0)
+    } finally {
+      storage.restore()
+      restore()
+    }
+  })
+})
+
 describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
+  test('a direct account switch clears the tab ID before automatic polling can send it', async () => {
+    const kp = makeEd25519KeyPair()
+    const restoreBrowser = installFakeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    let token = makeJwt({ sub: 'user_A' })
+    let calls = 0
+    try {
+      const config = {
+        publicKey: PK, environment: 'sandbox', session: 'direct',
+        getToken: () => token,
+        signingPublicKey: kp.publicKeyBase64,
+      } as const
+      const client = createInternalAppActor({
+        ...config,
+        fetch: async (input, init) => {
+          calls += 1
+          return signedJsonResponse(kp, input, init, {
+            data: { attemptId: 'att_A', url: 'https://checkout.stripe.com/pay', reused: true },
+          })
+        },
+      })
+      const checkoutOptions = {
+        successUrl: 'https://example.com/success',
+        cancelUrl: 'https://example.com/cancel',
+        customerEmail: 'buyer@example.com',
+      }
+      await client.checkout(SAMPLE_PKG, checkoutOptions)
+      expect([...storage.map]).toEqual([
+        [expect.stringMatching(/^appactor:pending:direct:[0-9a-f]{16}:sandbox$/), 'att_A'],
+      ])
+      const otherKey = createInternalAppActor({ ...config, publicKey: 'pk_other' })
+      const production = createInternalAppActor({ ...config, environment: 'production' })
+      const guest = createAppActor({ publicKey: PK, environment: 'sandbox', session: 'guest' })
+      expect(createInternalAppActor(config).getPendingCheckoutAttemptId()).toBe('att_A')
+      expect(otherKey.getPendingCheckoutAttemptId()).toBeNull()
+      expect(production.getPendingCheckoutAttemptId()).toBeNull()
+      expect(guest.getPendingCheckoutAttemptId()).toBeNull()
+
+      token = makeJwt({ sub: 'user_B' })
+      await expect(client.resumeCheckout()).rejects.toMatchObject({ code: 'ABORTED' })
+      expect(calls).toBe(1)
+      expect(storage.map.size).toBe(0)
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+
+      // A fresh instance can detect sign-out before it has ever acquired a token.
+      await client.checkout(SAMPLE_PKG, checkoutOptions)
+      const signedOut = createInternalAppActor({ ...config, getToken: () => null })
+      await expect(signedOut.resumeCheckout()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+      expect(storage.map.size).toBe(0)
+    } finally {
+      storage.restore()
+      restoreBrowser()
+    }
+  })
+
   test("requires getToken callback when session is 'direct'", () => {
     const missingGetToken = {
       publicKey: PK,
@@ -274,7 +443,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     }
   })
 
-  test('executes checkout -> resume -> getCustomerInfo -> openCustomerPortal with same-origin defaults and request-bound signing', async () => {
+  test('executes checkout -> resume -> getCustomerInfo -> createPortalSession with same-origin defaults and request-bound signing', async () => {
     const kp = makeEd25519KeyPair()
     const token = makeJwt({ iss: 'https://issuer.test', sub: 'user_1', exp: 9999999999 })
     const restoreLocation = installFakeLocation('https://app.localhost:19418', '/pricing')
@@ -352,9 +521,16 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         }) as typeof fetch,
       })
 
+      const checkoutEvents: CheckoutEvent[] = []
+      const snapshots: Array<CustomerInfo | null> = []
+      client.onCheckoutEvent(event => {
+        checkoutEvents.push(event)
+        snapshots.push(client.getCustomerInfoSnapshot())
+      })
       const checkout = await client.checkout(SAMPLE_PKG, { idempotencyKey: 'idem_direct_1' })
       expect(checkout).toEqual({
         attemptId: 'att_direct_1',
+        reused: false,
         url: 'https://checkout.stripe.com/c/pay/cs_test_1',
       })
       expect(seen[0].url).toBe(`${API_BASE}/v1/billing/me/checkout/sessions`)
@@ -388,20 +564,29 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       const events: unknown[] = []
       client.onCustomerInfoChanged((info) => events.push(info))
 
-      const attempt = await client.resumeCheckout('att_direct_1')
+      expect(client.getPendingCheckoutAttemptId()).toBe('att_direct_1')
+      const attempt = await client.resumeCheckout()
       expect(attempt.status).toBe('claimed')
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      expect(attempt.customerInfo).toBe(client.getCustomerInfoSnapshot()!)
+      expect(snapshots).toEqual([null, makeCustomerInfo()])
+      expect(checkoutEvents).toMatchObject([
+        { type: 'checkout.started', sessionMode: 'direct', checkoutSessionId: 'cs_test_1' },
+        { type: 'checkout.completed', customerInfo: { accessStatus: 'active' }, status: { status: 'claimed' } },
+      ])
+      expect(JSON.stringify(checkoutEvents)).not.toMatch(/cus_123|sub_123|Bearer/)
       expect(seen[1].url).toBe(`${API_BASE}/v1/billing/me/checkout/sessions/att_direct_1?environment=sandbox`)
       expect(seen[2].url).toBe(`${API_BASE}/v1/billing/me/entitlements?environment=sandbox`)
-      expect(client.hasEntitlement('premium')).toBe(true)
+      expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       expect(events).toHaveLength(1)
 
       const info = await client.getCustomerInfo()
       expect(seen[3].url).toBe(`${API_BASE}/v1/billing/me/entitlements?environment=sandbox`)
       expect(info.accessStatus).toBe('active')
-      expect(client.hasEntitlement('premium')).toBe(true)
+      expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       expect(events).toHaveLength(1)
 
-      const portal = await client.openCustomerPortal({ subscriptionId: 'sub_123' })
+      const portal = await client.createPortalSession({ subscriptionId: 'sub_123' })
       expect(portal).toEqual({ url: 'https://billing.stripe.com/p/session/direct_1' })
       expect(seen[4].body).toEqual({
         environment: 'sandbox',
@@ -476,10 +661,10 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     // 1. Concurrent calls share a single token fetch
     await Promise.all([
       client.getCustomerInfo(),
-      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+      client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
     ])
     expect(getTokenCalls).toBe(1)
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(listenerEvents).toHaveLength(1)
 
     // 2. Unsigned 401 triggers 1 refresh retry with jwtA2 (same sub), succeeds without SIGNATURE_INVALID or clearing snapshot
@@ -489,7 +674,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     expect(seenAuth.slice(-2)).toEqual([`Bearer ${jwtA1}`, `Bearer ${jwtA2}`])
     expect(seenPaths.every((p) => !p.includes('/guest/'))).toBe(true)
 
-    // 3. Unsigned 401 with unchanged token does NOT retry, clears snapshot, notifies listeners, redacts JWT
+    // 3. An unsigned 401 with an unchanged token cannot invalidate the session.
     fail401Count = 2
     try {
       await client.getCustomerInfo()
@@ -501,8 +686,8 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       expect(appErr.message).not.toContain(jwtA1)
       expect(appErr.message).not.toContain(jwtA2)
     }
-    expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(listenerEvents.at(-1)).toBeNull()
+    expect(client.getCustomerInfoSnapshot()).toEqual(afterRefresh)
+    expect(listenerEvents).toHaveLength(1)
 
     // 4. Token identity change (jwtA2 -> jwtB) clears cached snapshot & notifies listeners before fetching B
     fail401Count = 0
@@ -551,11 +736,11 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     const events: unknown[] = []
     client.onCustomerInfoChanged((info) => events.push(info))
     await expect(
-      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+      client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
     ).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(calls).toBe(1)
-    expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(events).toEqual([null])
+    expect(client.getCustomerInfoSnapshot()).toEqual(makeCustomerInfo())
+    expect(events).toEqual([])
   })
 
   test('clears cached customerInfo snapshot when getToken() rejects with AUTH_REQUIRED, and preserves snapshot on abort or transient NETWORK_ERROR', async () => {
@@ -603,7 +788,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
 
     // Seed snapshot with premium: true
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // Caller abort preserves snapshot
@@ -614,27 +799,27 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       code: 'ABORTED',
     })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // AbortError thrown by getToken() also preserves snapshot
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'ABORTED' })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // Transient NETWORK_ERROR preserves snapshot
     mode = 'network_throw'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     // Auth failure in getToken() clears snapshot and notifies listeners with null
     mode = 'auth_throw'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(events.at(-1)).toBeNull()
   })
 
@@ -666,7 +851,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     client.onCustomerInfoChanged((info) => events.push(info))
 
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     tokenFailure = new TypeError('Failed to fetch')
@@ -675,7 +860,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       retryable: true,
     })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     tokenFailure = Object.assign(new Error('Network unavailable'), {
@@ -686,7 +871,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       retryable: true,
     })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
   })
 
@@ -731,7 +916,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     client.onCustomerInfoChanged((info) => events.push(info))
 
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     return401 = true
@@ -747,7 +932,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       })
       expect(fetchCalls).toBe(fetchCallsBefore + 1)
       expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-      expect(client.hasEntitlement('premium')).toBe(true)
+      expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       expect(events).toHaveLength(1)
     }
   })
@@ -795,7 +980,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         utm: { source: 'google', medium: 'cpc' },
       })
 
-      await client.openCustomerPortal({ locale: 'tr-TR' })
+      await client.createPortalSession({ locale: 'tr-TR' })
       expect(seenBodies[1]).toMatchObject({
         locale: 'tr-TR',
       })
@@ -806,7 +991,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       expect('locale' in seenBodies[2]).toBe(false)
       expect('utm' in seenBodies[2]).toBe(false)
 
-      await client.openCustomerPortal()
+      await client.createPortalSession()
       expect('locale' in seenBodies[3]).toBe(false)
 
       // Preserves IDENTITY_AUTH_DISABLED and ANONYMOUS_IDENTITY_NOT_ALLOWED cleanly
@@ -847,11 +1032,56 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       getToken: () => 'tok_1',
     })
     await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(client.createPortalSession()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   })
 })
 
 describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
+  test('a cancel URL return and tab close without a status read produce no terminal event', async () => {
+    const kp = makeEd25519KeyPair()
+    const restoreBrowser = installFakeBrowserGlobals()
+    const storage = installFakeSessionStorage()
+    const tab = new EventTarget()
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: tab })
+    const events: CheckoutEvent[] = []
+    let requests = 0
+    const mount = () => {
+      const client = createInternalAppActor({
+        publicKey: PK, environment: 'sandbox', session: 'guest', signingPublicKey: kp.publicKeyBase64,
+        fetch: async (input, init) => {
+          requests += 1
+          return signedJsonResponse(kp, input, init, {
+            data: { attemptId: 'att_cancel', url: 'https://checkout.stripe.com/pay' },
+          })
+        },
+      })
+      client.onCheckoutEvent(event => events.push(event))
+      return client
+    }
+    try {
+      const start = mount()
+      await start.checkout(SAMPLE_PKG, {
+        successUrl: 'https://example.com/success', cancelUrl: 'https://example.com/cancel',
+      })
+      start.destroy()
+      const restoreLocation = installFakeLocation('https://example.com', '/cancel')
+      try {
+        const returning = mount()
+        expect(returning.getPendingCheckoutAttemptId()).toBe('att_cancel')
+        tab.dispatchEvent(new Event('beforeunload'))
+        tab.dispatchEvent(new Event('pagehide'))
+        returning.destroy()
+        expect(requests).toBe(1)
+        expect(events.map(event => event.type)).toEqual(['checkout.started'])
+      } finally {
+        restoreLocation()
+      }
+    } finally {
+      storage.restore()
+      restoreBrowser()
+    }
+  })
+
   test('generates 32B hex guestSecret lazily in sessionStorage scoped by pk hash + env, runs checkout -> resume(portalUrl) -> createRedemptionLink, rejects personal APIs', async () => {
     const kp = makeEd25519KeyPair()
     const restoreBrowser = installFakeBrowserGlobals()
@@ -880,7 +1110,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
                 environment: 'sandbox',
                 expiresAt: 1790000000,
                 mode: 'subscription',
-                reused: false,
+                reused: true,
                 sessionId: 'cs_guest_1',
                 status: 'pending_payment',
                 url: 'https://checkout.stripe.com/c/pay/cs_guest_1',
@@ -924,15 +1154,19 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       expect('getCustomerInfoSnapshot' in client).toBe(false)
       expect('onCustomerInfoChanged' in client).toBe(false)
       expect('hasEntitlement' in client).toBe(false)
-      expect('openCustomerPortal' in client).toBe(false)
+      expect('createPortalSession' in client).toBe(false)
       expect(storage.map.size).toBe(0)
 
+      const checkoutEvents: CheckoutEvent[] = []
+      client.onCheckoutEvent(event => checkoutEvents.push(event))
       const checkout = await client.checkout(SAMPLE_PKG, {
         idempotencyKey: 'idem_guest_1',
         customerEmail: 'guest@example.com',
         locale: 'de-DE',
       })
       expect(checkout.attemptId).toBe('att_guest_1')
+      expect(checkout.reused).toBe(true)
+      expect(checkout.storagePersisted).toBe(true)
       expect(seen[0].body).toMatchObject({
         customerEmail: 'guest@example.com',
         locale: 'de-DE',
@@ -940,21 +1174,33 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
 
       const pkHashPrefix = createHash('sha256').update(PK).digest('hex').slice(0, 16)
       const expectedKey = `appactor:guest:${pkHashPrefix}:sandbox`
-      expect(Array.from(storage.map.keys())).toEqual([expectedKey])
+      expect(storage.map.size).toBe(2)
+      const pendingKey = [...storage.map.keys()].find(key => key !== expectedKey)!
+      expect(pendingKey).toMatch(/^appactor:pending:guest:[0-9a-f]{16}:sandbox$/)
+      expect(storage.map.get(pendingKey)).toBe('att_guest_1')
       const guestSecret = storage.map.get(expectedKey)!
       expect(guestSecret).toMatch(/^[0-9a-f]{64}$/)
       expect(seen[0].headers.get('Authorization')).toBe(`Bearer ${guestSecret}`)
       expect(seen[0].credentials).toBe('omit')
       expect(seen[0].url).not.toContain(guestSecret)
 
-      const attempt = await client.resumeCheckout('att_guest_1')
+      const attempt = await client.resumeCheckout({ signal: new AbortController().signal })
       expect(attempt.status).toBe('claimable')
+      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      const completedKey = pendingKey.replace(':pending:', ':completed:')
+      expect([...storage.map.keys()]).toEqual([expectedKey, completedKey])
+      expect(storage.map.get(completedKey)).toBe('["att_guest_1"]')
+      expect(checkoutEvents).toMatchObject([
+        { type: 'checkout.completed', attemptId: 'att_guest_1', status: { status: 'claimable' } },
+      ])
+      expect(JSON.stringify(checkoutEvents)).not.toContain(guestSecret)
+      expect(JSON.stringify(checkoutEvents)).not.toMatch(/portalUrl|guest@example.com/)
       expect(attempt.portalUrl).toBe('https://billing.stripe.com/p/login/sandbox_portal')
       expect(seen[1].url).toBe(`${API_BASE}/v1/billing/guest/checkout/sessions/att_guest_1?environment=sandbox`)
       expect(seen[1].headers.get('Authorization')).toBe(`Bearer ${guestSecret}`)
 
-      const link = await client.createRedemptionLink('att_guest_1', { regenerate: true })
-      expect(link).toEqual({ redemptionUrl: 'https://app.localhost:19418/redeem#token=abc123' })
+      const link = await client.createRedemptionLink(attempt.attemptId, { regenerate: true })
+      expect(link).toEqual({ url: 'https://app.localhost:19418/redeem#token=abc123' })
       expect(seen[2].body).toEqual({
         environment: 'sandbox',
         attemptId: 'att_guest_1',
@@ -967,6 +1213,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
 
       // A second client instance with the same publicKey + env reuses the persisted guestSecret
       let reusedAuth = ''
+      let guestStatus = 'claimable'
       const client2 = createInternalAppActor({
         publicKey: PK,
         environment: 'sandbox',
@@ -981,21 +1228,71 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
               environment: 'sandbox',
               offeringKey: 'example_web_sandbox',
               packageKey: 'yearly',
-              status: 'claimable',
-              redemptionEligible: true,
+              status: guestStatus,
+              redemptionEligible: guestStatus === 'claimable',
               retryAfterMs: 0,
               portalUrl: null,
             },
           })
         }) as typeof fetch,
       })
+      client2.onCheckoutEvent(event => checkoutEvents.push(event))
       const attempt2 = await client2.resumeCheckout('att_guest_1')
+      guestStatus = 'claimed'
+      expect((await client2.resumeCheckout('att_guest_1')).status).toBe('claimed')
+      expect(checkoutEvents).toHaveLength(1)
       expect(reusedAuth).toBe(`Bearer ${guestSecret}`)
       expect(attempt2.portalUrl).toBeNull()
+
+      storage.map.clear()
+      expect((await client.checkout(SAMPLE_PKG)).storagePersisted).toBe(false)
     } finally {
       storage.restore()
       restoreLocation()
       restoreBrowser()
+    }
+  })
+
+  test('checkout reports memory-only guest sessions when storage access or writes fail', async () => {
+    const kp = makeEd25519KeyPair()
+    for (const behavior of [{ throwOnAccess: true }, { throwOnWrite: true }]) {
+      const restoreBrowser = installFakeBrowserGlobals()
+      const storage = installFakeSessionStorage(behavior)
+      try {
+        const client = createInternalAppActor({
+          publicKey: PK,
+          environment: 'sandbox',
+          session: 'guest',
+          signingPublicKey: kp.publicKeyBase64,
+          fetch: async (input, init) => signedJsonResponse(kp, input, init, {
+            data: init?.method === 'POST'
+              ? { attemptId: 'att_mem', url: 'https://checkout.stripe.com/c/pay/guest' }
+              : {
+                  attemptId: 'att_mem', environment: 'sandbox', offeringKey: 'web', packageKey: 'yearly',
+                  status: 'expired', redemptionEligible: false, retryAfterMs: 0,
+                },
+          }),
+        })
+        const events: CheckoutEvent[] = []
+        client.onCheckoutEvent(event => events.push(event))
+        const result = await client.checkout(SAMPLE_PKG, {
+          successUrl: 'https://example.com/success',
+          cancelUrl: 'https://example.com/cancel',
+        })
+        expect(result.storagePersisted).toBe(false)
+        expect(events).toEqual([{
+          type: 'checkout.started', attemptId: 'att_mem', sessionMode: 'guest', reused: false,
+        }])
+        expect(client.getPendingCheckoutAttemptId()).toBe('att_mem')
+        expect((await client.resumeCheckout()).status).toBe('expired')
+        expect(client.getPendingCheckoutAttemptId()).toBeNull()
+        expect((await client.resumeCheckout(result.attemptId)).status).toBe('expired')
+        expect(events.map(event => event.type)).toEqual(['checkout.started', 'checkout.expired'])
+        expect(storage.map.size).toBe(0)
+      } finally {
+        storage.restore()
+        restoreBrowser()
+      }
     }
   })
 
@@ -1254,15 +1551,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         expect(JSON.stringify(appErr.toJSON())).not.toContain(secretEmail)
         expect(JSON.stringify(appErr.toJSON())).not.toContain(secretEmail.toLowerCase())
       }
-
-      // Backend client does not expose guest recovery method
-      const backendClient = createAppActor({
-        publicKey: PK,
-        environment: 'sandbox',
-        session: 'backend',
-      })
-      expect(backendClient.session).toBe('backend')
-      expect('requestRedemptionEmail' in backendClient).toBe(false)
     } finally {
       storage.restore()
       restoreBrowser()
@@ -1378,6 +1666,29 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
 })
 
 describe('request-bound Ed25519 response signing verification', () => {
+  test('missing crypto.subtle gives secure-context guidance for catalog and billing requests', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} })
+    try {
+      const client = createAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'guest',
+        fetch: async () => { throw new Error('Unexpected request without WebCrypto') },
+      })
+      const expected = {
+        code: 'VALIDATION_ERROR',
+        message: expect.stringMatching(/crypto\.subtle.*HTTPS.*localhost/),
+        retryable: false,
+      }
+      await expect(client.getOfferings()).rejects.toMatchObject(expected)
+      await expect(client.requestRedemptionEmail('buyer@example.com')).rejects.toMatchObject(expected)
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'crypto', original)
+      else delete (globalThis as { crypto?: unknown }).crypto
+    }
+  })
+
   test('rejects tampered body, wrong nonce, missing header, stale timestamp, wrong status/apiKey, and wrong key with SIGNATURE_INVALID', async () => {
     const kp = makeEd25519KeyPair()
     const rogueKp = makeEd25519KeyPair()
@@ -1506,8 +1817,13 @@ describe('request-bound Ed25519 response signing verification', () => {
         signedJsonResponse(kp, input, init, { data: claimedAttempt })) as typeof fetch,
     })
 
+    const callsAtCompletion: number[] = []
+    client.onCheckoutEvent(event => {
+      if (event.type === 'checkout.completed') callsAtCompletion.push(getTokenCalls)
+    })
     const started = Date.now()
     const attempt = await client.resumeCheckout('att_claimed_timeout')
+    expect(callsAtCompletion).toEqual([2])
     const elapsed = Date.now() - started
 
     expect(attempt.status).toBe('claimed')
@@ -1585,7 +1901,7 @@ describe('request-bound Ed25519 response signing verification', () => {
     expect(badSigCalls).toBe(1)
   })
 
-  test('unsigned JSON 429 retries in resumeCheckout, unsigned JSON 503 on POST checkout is retryable NETWORK_ERROR, and partial signature headers fail closed', async () => {
+  test('unsigned JSON 429 retries in resumeCheckout, unsigned JSON 503 on POST checkout is retryable SERVER_ERROR, and partial signature headers fail closed', async () => {
     const kp = makeEd25519KeyPair()
     const restoreLocation = installFakeLocation('https://app.localhost:19418', '/pricing')
     const claimableAttempt = {
@@ -1651,7 +1967,7 @@ describe('request-bound Ed25519 response signing verification', () => {
       })
 
       await expect(post503Client.checkout(SAMPLE_PKG)).rejects.toMatchObject({
-        code: 'NETWORK_ERROR',
+        code: 'SERVER_ERROR',
         retryable: true,
         status: 503,
         requestId: 'req_gw_503_post',
@@ -1846,7 +2162,7 @@ describe('request-bound Ed25519 response signing verification', () => {
 
     // Establish session for user A
     await client.getCustomerInfo()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     // Switch to user B before probe 1 of resumeCheckout()
     currentToken = jwtB
@@ -1898,7 +2214,7 @@ describe('request-bound Ed25519 response signing verification', () => {
     currentToken = jwtB
     const [info, portal] = await Promise.all([
       client.getCustomerInfo(),
-      client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
+      client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
     ])
     expect(getTokenCalls).toBe(2)
     expect(seenBRequests).toBe(2)

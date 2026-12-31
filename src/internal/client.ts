@@ -4,8 +4,9 @@ import type {
   AppActorClientConfig,
   BackendAppActorClient,
   BackendAppActorConfig,
-  CheckoutAttempt,
+  CheckoutEventListener,
   CheckoutOptions,
+  CheckoutStatusResult,
   CustomerInfo,
   CustomerInfoListener,
   DirectAppActorClient,
@@ -13,6 +14,7 @@ import type {
   GetOfferingsOptions,
   GuestAppActorClient,
   GuestAppActorConfig,
+  MountCheckoutOptions,
   PortalOptions,
   RedemptionLinkOptions,
   RequestOptions,
@@ -20,16 +22,13 @@ import type {
   WebOfferingsResult,
   WebPackage,
 } from '../types.js'
-import { fetchWebOfferings, normalizeInitialOfferings } from './catalog.js'
-import {
-  fetchCustomerInfo,
-  requestCustomerPortal,
-  requestGuestRedemptionEmail,
-  requestRedemptionLink,
-  resumeCheckoutAttempt,
-  startCheckout,
-} from './checkout.js'
-import { createClientCore, hasEntitlementValue } from './core.js'
+import { fetchWebOfferings } from './catalog.js'
+import { startCheckout } from './checkout.js'
+import { createClientCore } from './core.js'
+import { fetchCustomerInfo, requestCustomerPortal } from './customer.js'
+import { mountCheckout } from './embedded-checkout.js'
+import { resumeCheckoutAttempt } from './polling.js'
+import { requestGuestRedemptionEmail, requestRedemptionLink } from './redemption.js'
 
 export type InternalAppActorConfig =
   | (BackendAppActorConfig & SigningKeyOverrides)
@@ -41,24 +40,35 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   let seededOfferings = normalized.initialOfferings
 
   const base = {
+    captureUtm: core.utm.capture,
+    getUtm: core.utm.get,
+    clearUtm: core.utm.clear,
+
+    onCheckoutEvent(listener: CheckoutEventListener): () => void {
+      return core.checkoutEvents.subscribe(listener)
+    },
+
     async getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult> {
       core.assertActive(opts?.signal)
-      if (opts?.forceRefresh) {
-        seededOfferings = null
-      } else if (seededOfferings !== null) {
-        const result = normalizeInitialOfferings(seededOfferings)
-        seededOfferings = null
-        return result
-      }
+      const seed = seededOfferings
+      seededOfferings = null
+      if (seed !== null && !opts?.forceRefresh) return seed
       return fetchWebOfferings(core, opts)
     },
 
-    checkout(pkg: WebPackage, opts?: CheckoutOptions): Promise<{ attemptId: string; url: string }> {
-      return startCheckout(core, pkg, opts)
+    getPendingCheckoutAttemptId(): string | null {
+      return core.pendingCheckout.get()
     },
 
-    resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutAttempt> {
-      return resumeCheckoutAttempt(core, attemptId, opts)
+    mountCheckout(pkg: WebPackage, opts: MountCheckoutOptions) {
+      return mountCheckout(core, pkg, opts)
+    },
+
+    resumeCheckout(
+      attemptIdOrOpts?: string | ResumeCheckoutOptions,
+      opts?: ResumeCheckoutOptions,
+    ): Promise<CheckoutStatusResult> {
+      return resumeCheckoutAttempt(core, attemptIdOrOpts, opts)
     },
 
     destroy(): void {
@@ -70,9 +80,16 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   const createRedemptionLink = (
     attemptId: string,
     opts?: RedemptionLinkOptions,
-  ): Promise<{ redemptionUrl: string }> => requestRedemptionLink(core, attemptId, opts)
+  ) => requestRedemptionLink(core, attemptId, opts)
+
+  const requestRedemptionEmail = (email: string, opts?: RequestOptions) =>
+    requestGuestRedemptionEmail(core, email, opts)
 
   const customerMethods = {
+    checkout(pkg: WebPackage, opts?: CheckoutOptions) {
+      return startCheckout(core, pkg, opts)
+    },
+
     getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo> {
       return fetchCustomerInfo(core, opts)
     },
@@ -85,11 +102,7 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       return core.onCustomerInfoChanged(listener)
     },
 
-    hasEntitlement(key: string, info?: CustomerInfo | null): boolean {
-      return info === undefined ? core.hasEntitlement(key) : hasEntitlementValue(key, info)
-    },
-
-    openCustomerPortal(opts?: PortalOptions): Promise<{ url: string }> {
+    createPortalSession(opts?: PortalOptions) {
       return requestCustomerPortal(core, opts)
     },
   }
@@ -99,6 +112,7 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       session: 'backend',
       ...base,
       createRedemptionLink,
+      requestRedemptionEmail,
       ...customerMethods,
     }
     return client
@@ -116,10 +130,12 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   const client: GuestAppActorClient = {
     session: 'guest',
     ...base,
-    createRedemptionLink,
-    requestRedemptionEmail(email: string, opts?: RequestOptions): Promise<{ accepted: true }> {
-      return requestGuestRedemptionEmail(core, email, opts)
+    async checkout(pkg, opts) {
+      const result = await startCheckout(core, pkg, opts)
+      return { ...result, storagePersisted: core.billing.isGuestSecretPersisted() }
     },
+    createRedemptionLink,
+    requestRedemptionEmail,
   }
   return client
 }

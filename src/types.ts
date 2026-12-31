@@ -1,10 +1,19 @@
 export type AppActorEnvironment = 'production' | 'sandbox'
 export type AppActorSessionMode = 'backend' | 'direct' | 'guest'
 export type CheckoutAttemptStatus = 'pending_payment' | 'claimable' | 'claimed' | 'failed' | 'expired'
-export type AccessStatus = 'active' | 'inactive' | 'unknown'
+export type AccessStatus = 'active' | 'inactive'
 
 export type AppActorErrorCode =
+  | 'INVALID_API_KEY'
+  | 'INVALID_IDENTITY_TOKEN'
+  | 'INVALID_GUEST_SECRET'
   | 'AUTH_REQUIRED'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'RATE_LIMITED'
+  | 'SERVER_ERROR'
+  | 'NETWORK_ERROR'
   | 'IDENTITY_AUTH_DISABLED'
   | 'GUEST_CHECKOUT_DISABLED'
   | 'GUEST_RECOVERY_DISABLED'
@@ -16,42 +25,50 @@ export type AppActorErrorCode =
   | 'INVALID_ENVIRONMENT'
   | 'LINK_EXPIRED'
   | 'PAYMENT_NOT_CONFIRMED'
-  | 'RATE_LIMITED'
   | 'SIGNATURE_INVALID'
-  | 'NETWORK_ERROR'
   | 'ABORTED'
   | 'MISSING_WEB_OFFERING'
   | 'VALIDATION_ERROR'
 
 export interface AppActorErrorShape {
-  code: AppActorErrorCode
-  message: string
-  retryable: boolean
-  requestId: string
-  status?: number
-  retryAfterMs?: number
-  details?: Record<string, unknown>
+  readonly code: AppActorErrorCode
+  readonly message: string
+  readonly retryable: boolean
+  /** Server request ID, or null if none was provided. */
+  readonly requestId: string | null
+  readonly status?: number
+  readonly retryAfterMs?: number
+  readonly details?: Readonly<Record<string, unknown>>
 }
 
 export interface WebUtmParams {
-  source?: string
-  medium?: string
-  campaign?: string
-  content?: string
-  term?: string
+  readonly source?: string
+  readonly medium?: string
+  readonly campaign?: string
+  readonly content?: string
+  readonly term?: string
+}
+
+export interface WebUtmConfig {
+  /** Defaults to session storage. Both modes fall back to per-client memory. */
+  storage?: 'session' | 'local'
+  /** Local storage lifetime in whole days (1..30, default 7). */
+  ttlDays?: number
+  /** Checked on capture, read and checkout, including explicit UTM overrides. */
+  canCollect?: () => boolean
 }
 
 export interface WebPackage {
-  offeringKey: string
-  lookupKey: string
-  packageType: string
-  displayName: string
-  position: number
-  amountMicros: number
-  currency: string
-  billingPeriodUnit: 'day' | 'week' | 'month' | 'year' | null
-  billingPeriodCount: number | null
-  entitlementKeys: string[]
+  readonly offeringKey: string
+  readonly lookupKey: string
+  readonly packageType: string
+  readonly displayName: string
+  readonly position: number
+  readonly amountMicros: number
+  readonly currency: string
+  readonly billingPeriodUnit: 'day' | 'week' | 'month' | 'year' | null
+  readonly billingPeriodCount: number | null
+  readonly entitlementKeys: readonly string[]
   readonly productType: 'subscription' | 'non_consumable'
   readonly trialPeriodDays: number | null
   readonly allowPromotionCodes: boolean
@@ -59,67 +76,106 @@ export interface WebPackage {
 }
 
 export interface WebOffering {
-  lookupKey: string
-  displayName: string | null
-  revision: string
-  packages: WebPackage[]
+  readonly lookupKey: string
+  readonly displayName: string | null
+  readonly revision: string
+  readonly packages: readonly WebPackage[]
 }
 
 export interface WebOfferingsResult {
-  environment: AppActorEnvironment
-  currentOffering: WebOffering | null
-  offerings: WebOffering[]
+  readonly environment: AppActorEnvironment
+  readonly currentOffering: WebOffering | null
+  readonly offerings: readonly WebOffering[]
+}
+
+export interface CheckoutResult {
+  readonly attemptId: string
+  readonly url: string
+  /** True when the server returned an existing checkout session. */
+  readonly reused: boolean
 }
 
 export interface CheckoutAttempt {
-  attemptId: string
-  environment: AppActorEnvironment
-  offeringKey: string
-  packageKey: string
-  status: CheckoutAttemptStatus
-  redemptionEligible: boolean
+  readonly attemptId: string
+  readonly environment: AppActorEnvironment
+  readonly offeringKey: string
+  readonly packageKey: string
+  readonly status: CheckoutAttemptStatus
+  readonly redemptionEligible: boolean
   /** Suggested delay in milliseconds for caller-driven follow-up polling if `resumeCheckout()` returns `pending_payment`. */
-  retryAfterMs: number
-  closedReason?: string
-  claimExpiresAt?: string
+  readonly retryAfterMs: number
+  readonly closedReason?: string
+  readonly claimExpiresAt?: string
   /** Permanent per-environment Stripe Customer Portal login URL (guest status reads when configured). */
-  portalUrl?: string | null
+  readonly portalUrl?: string | null
 }
 
+export interface CheckoutStatusResult extends CheckoutAttempt {
+  /** Frozen snapshot from a successful customer refresh after a claimed checkout. */
+  readonly customerInfo?: CustomerInfo
+}
+
+/** Event snapshots omit portal URLs and mask customer and subscription identifiers. */
+export type CheckoutEvent =
+  | {
+      readonly type: 'checkout.started'
+      readonly attemptId: string
+      readonly sessionMode: AppActorSessionMode
+      readonly reused?: false
+      readonly checkoutSessionId?: string
+    }
+  | { readonly type: 'checkout.pending'; readonly attemptId: string; readonly status: CheckoutStatusResult }
+  | {
+      readonly type: 'checkout.completed'
+      readonly attemptId: string
+      readonly status: CheckoutStatusResult
+      readonly customerInfo?: CustomerInfo
+    }
+  | { readonly type: 'checkout.failed'; readonly attemptId: string; readonly status: CheckoutStatusResult }
+  | { readonly type: 'checkout.expired'; readonly attemptId: string; readonly status: CheckoutStatusResult }
+
+export type CheckoutEventListener = (event: CheckoutEvent) => void
+
+type CustomerStore = 'stripe' | 'apple' | 'google' | 'promotional'
+
 export interface CustomerEntitlement {
-  key: string
-  isActive: boolean
-  status: string
-  store: 'stripe' | 'apple' | 'google' | (string & {})
-  productId: string | null
-  expiresAt: string | null
-  willRenew: boolean
+  readonly key: string
+  readonly isActive: boolean
+  readonly status: string
+  readonly store: CustomerStore
+  readonly productId: string | null
+  readonly expiresAt: string | null
+  readonly willRenew: boolean
 }
 
 export interface CustomerSubscription {
-  subscriptionId: string | null
-  stripeCustomerId: string | null
-  store: 'stripe' | 'apple' | 'google' | (string & {})
-  canManage: boolean
-  expiresAt: string | null
-  willRenew: boolean
+  readonly subscriptionId: string | null
+  readonly stripeCustomerId: string | null
+  readonly store: CustomerStore
+  readonly canManage: boolean
+  readonly expiresAt: string | null
+  readonly willRenew: boolean
 }
 
 export interface CustomerInfo {
-  environment: AppActorEnvironment
-  accessStatus: AccessStatus
-  fetchedAt: string
-  entitlements: CustomerEntitlement[]
-  subscriptions: CustomerSubscription[]
+  readonly appUserId?: string
+  readonly environment: AppActorEnvironment
+  readonly accessStatus: AccessStatus
+  readonly fetchedAt: string
+  readonly entitlements: readonly CustomerEntitlement[]
+  readonly subscriptions: readonly CustomerSubscription[]
 }
 
 interface BaseAppActorClientConfig {
   publicKey: string
   environment: AppActorEnvironment
+  /** Opt in to last non-direct UTM capture on creation and automatic checkout attribution. */
+  utm?: boolean | WebUtmConfig
   apiBaseUrl?: string
   fetch?: (input: string, init?: RequestInit) => Promise<Response>
   /** Per-request HTTP timeout in milliseconds covering fetch and body read (default 15000, range 100..300000). */
   timeoutMs?: number
+  /** Trusted catalog for the first getOfferings() call only. Later calls fetch the signed catalog. */
   initialOfferings?: WebOfferingsResult | null
 }
 
@@ -131,8 +187,9 @@ export interface BackendAppActorConfig extends BaseAppActorClientConfig {
 
 export interface DirectAppActorConfig extends BaseAppActorClientConfig {
   session: 'direct'
-  /** Returns the current user's provider JWT (Firebase, Supabase, Clerk, or Custom OIDC). */
-  getToken: (context: { forceRefresh: boolean }) => Promise<string | null> | string | null
+  /** Returns the current provider JWT, or null or undefined when signed out. */
+  getToken: (context: { readonly forceRefresh: boolean }) =>
+    string | null | undefined | Promise<string | null | undefined>
   initialCustomerInfo?: CustomerInfo | null
 }
 
@@ -150,7 +207,7 @@ export interface RequestOptions {
 }
 
 export interface GetOfferingsOptions extends RequestOptions {
-  /** Bypasses and clears the one-shot `initialOfferings` seed; there is no client-side catalog cache. */
+  /** Discards unused `initialOfferings` and fetches immediately. Has no effect after the seed is consumed. */
   forceRefresh?: boolean
 }
 
@@ -158,35 +215,73 @@ interface BaseCheckoutOptions extends RequestOptions {
   idempotencyKey?: string
   customerEmail?: string
   locale?: string
-  utm?: WebUtmParams | undefined
+  /** Replaces captured UTM for this checkout. Pass null to omit attribution. */
+  utm?: WebUtmParams | null | undefined
 }
 
 export interface BackendCheckoutOptions extends BaseCheckoutOptions {
   mode?: 'account' | 'guest'
 }
 
-export interface DirectCheckoutOptions extends BaseCheckoutOptions {
+/** Redirect options shared by direct and guest checkout. */
+export interface BrowserCheckoutOptions extends BaseCheckoutOptions {
   /** Optional override; defaults to a safe same-origin callback URL. */
   successUrl?: string
   /** Optional override; defaults to a safe same-origin callback URL. */
   cancelUrl?: string
 }
 
-export interface GuestCheckoutOptions extends BaseCheckoutOptions {
-  /** Optional override; defaults to a safe same-origin callback URL. */
-  successUrl?: string
-  /** Optional override; defaults to a safe same-origin callback URL. */
-  cancelUrl?: string
+export type CheckoutOptions = BackendCheckoutOptions | BrowserCheckoutOptions
+
+/** The subset of Stripe.js needed for Embedded Checkout, across Stripe.js versions. */
+export interface StripeLike {
+  createEmbeddedCheckoutPage?(options: {
+    fetchClientSecret: () => Promise<string>
+    onComplete: () => void
+  }): Promise<{
+    mount(target: string | HTMLElement): void
+    unmount(): void
+    destroy(): void
+  }>
+  initEmbeddedCheckout?: StripeLike['createEmbeddedCheckoutPage']
 }
 
-export type CheckoutOptions =
-  | BackendCheckoutOptions
-  | DirectCheckoutOptions
-  | GuestCheckoutOptions
-
-export interface ResumeCheckoutOptions extends RequestOptions {
-  onUpdate?: (attempt: CheckoutAttempt) => void
+export interface MountCheckoutOptions extends BaseCheckoutOptions {
+  /** Absolute callback URL for payment methods that redirect away from the page. */
+  returnUrl: string
+  /** Defaults to if_required. */
+  redirectOnCompletion?: 'if_required' | 'always'
+  /** Omit to mount later with handle.mount(). */
+  container?: string | HTMLElement
+  /** Overrides the Stripe publishable key supplied by the server. */
+  publishableKey?: string
+  /** Supply an initialized Stripe instance to skip script injection. */
+  stripe?: StripeLike
+  scriptNonce?: string
+  /** Only supported in backend sessions. */
+  mode?: 'account' | 'guest'
+  /** Called after inline completion. Use checkout events for server-confirmed status. */
+  onComplete?: () => void
 }
+
+export interface EmbeddedCheckoutReadyResult {
+  readonly attemptId: string
+  readonly checkoutSessionId: string
+  readonly reused: boolean
+  /** Guest sessions only. False if the guest secret is held only in memory. */
+  readonly storagePersisted?: boolean
+}
+
+export interface EmbeddedCheckoutHandle {
+  /** Resolves after Stripe initializes and the optional container is mounted. */
+  readonly ready: Promise<EmbeddedCheckoutReadyResult>
+  mount(target: string | HTMLElement): Promise<void>
+  unmount(): Promise<void>
+  /** Aborts setup and releases this instance. Safe to call repeatedly. */
+  destroy(): Promise<void>
+}
+
+export type ResumeCheckoutOptions = RequestOptions
 
 export interface BackendRedemptionLinkOptions extends RequestOptions {
   regenerate?: boolean
@@ -218,57 +313,73 @@ export type PortalOptions = BackendPortalOptions | DirectPortalOptions
 
 export type CustomerInfoListener = (info: CustomerInfo | null) => void
 
-interface BaseAppActorClient {
-  /** Fetches and verifies the signed web offerings catalog for the configured environment. */
+interface BaseAppActorClient<MountOptions = Omit<MountCheckoutOptions, 'mode'>> {
+  /** Captures a new campaign when enabled. Defaults to the current URL and preserves direct visits. */
+  captureUtm(input?: string | URL | URLSearchParams): WebUtmParams | undefined
+  /** Returns the unexpired campaign when collection is allowed. */
+  getUtm(): WebUtmParams | undefined
+  /** Clears the captured campaign from memory and storage even after consent is revoked. */
+  clearUtm(): void
+  /** Listens for checkout activity on this client and returns an unsubscribe function. */
+  onCheckoutEvent(listener: CheckoutEventListener): () => void
+  /** Uses initialOfferings once unless forceRefresh is true. Otherwise fetches and verifies the signed catalog on each call. */
   getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult>
-  /** Polls a checkout attempt until it leaves `pending_payment` or polling finishes. */
-  resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutAttempt>
+  /** Starts Embedded Checkout and immediately returns a handle for setup and cleanup. */
+  mountCheckout(pkg: WebPackage, opts: MountOptions): EmbeddedCheckoutHandle
+  /** Returns this tab's pending checkout ID, or null if none is available. */
+  getPendingCheckoutAttemptId(): string | null
+  /** Polls this tab's pending checkout. Rejects with VALIDATION_ERROR if there is none. */
+  resumeCheckout(opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
+  /** Polls an explicit attempt, defaulting to this tab's pending checkout if omitted. */
+  resumeCheckout(attemptId?: string, opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
   /** Aborts in-flight requests and releases listeners for this client instance. */
   destroy(): void
 }
 
-export interface BackendAppActorClient extends BaseAppActorClient {
+interface RedemptionEmailClient {
+  /** Requests a guest purchase activation email without requiring or creating a guest session. */
+  requestRedemptionEmail(email: string, opts?: RequestOptions): Promise<{ readonly accepted: true }>
+}
+
+export interface BackendAppActorClient extends BaseAppActorClient<MountCheckoutOptions>, RedemptionEmailClient {
   readonly session: 'backend'
   /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
-  checkout(pkg: WebPackage, opts?: BackendCheckoutOptions): Promise<{ attemptId: string; url: string }>
+  checkout(pkg: WebPackage, opts?: BackendCheckoutOptions): Promise<CheckoutResult>
   /** Creates a redemption link for a claimable guest checkout attempt (call only on user action). */
-  createRedemptionLink(attemptId: string, opts?: BackendRedemptionLinkOptions): Promise<{ redemptionUrl: string }>
+  createRedemptionLink(attemptId: string, opts?: BackendRedemptionLinkOptions): Promise<{ readonly url: string }>
   /** Fetches the current customer's entitlements and subscriptions and updates the snapshot. */
   getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo>
-  /** Returns a cloned copy of the latest cached customer info, or `null` if unavailable. */
+  /** Returns the same frozen snapshot until refreshed or cleared, or `null` if unavailable. */
   getCustomerInfoSnapshot(): CustomerInfo | null
   /** Subscribes to customer info updates (including `null` when cleared) and returns an unsubscribe function. */
   onCustomerInfoChanged(listener: CustomerInfoListener): () => void
-  /** Returns whether the given entitlement key is active in the provided or cached customer info. */
-  hasEntitlement(key: string, info?: CustomerInfo | null): boolean
   /** Creates a Stripe Customer Portal session URL for managing the customer's subscription. */
-  openCustomerPortal(opts?: BackendPortalOptions): Promise<{ url: string }>
+  createPortalSession(opts?: BackendPortalOptions): Promise<{ readonly url: string }>
 }
 
 export interface DirectAppActorClient extends BaseAppActorClient {
   readonly session: 'direct'
   /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
-  checkout(pkg: WebPackage, opts?: DirectCheckoutOptions): Promise<{ attemptId: string; url: string }>
+  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<CheckoutResult>
   /** Fetches the current customer's entitlements and subscriptions and updates the snapshot. */
   getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo>
-  /** Returns a cloned copy of the latest cached customer info, or `null` if unavailable. */
+  /** Returns the same frozen snapshot until refreshed or cleared, or `null` if unavailable. */
   getCustomerInfoSnapshot(): CustomerInfo | null
   /** Subscribes to customer info updates (including `null` when cleared) and returns an unsubscribe function. */
   onCustomerInfoChanged(listener: CustomerInfoListener): () => void
-  /** Returns whether the given entitlement key is active in the provided or cached customer info. */
-  hasEntitlement(key: string, info?: CustomerInfo | null): boolean
   /** Creates a Stripe Customer Portal session URL for managing the customer's subscription. */
-  openCustomerPortal(opts?: DirectPortalOptions): Promise<{ url: string }>
+  createPortalSession(opts?: DirectPortalOptions): Promise<{ readonly url: string }>
 }
 
-export interface GuestAppActorClient extends BaseAppActorClient {
+export interface GuestAppActorClient extends BaseAppActorClient, RedemptionEmailClient {
   readonly session: 'guest'
-  /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
-  checkout(pkg: WebPackage, opts?: GuestCheckoutOptions): Promise<{ attemptId: string; url: string }>
+  /** Creates a Stripe Checkout session and reports whether this tab can recover the guest session. */
+  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<CheckoutResult & {
+    /** False when the guest secret is only in memory and will be lost on redirect. */
+    readonly storagePersisted: boolean
+  }>
   /** Creates a redemption link for a claimable guest checkout attempt (call only on user action). */
-  createRedemptionLink(attemptId: string, opts?: GuestRedemptionLinkOptions): Promise<{ redemptionUrl: string }>
-  /** Requests a guest purchase activation email without requiring or creating a guest session. */
-  requestRedemptionEmail(email: string, opts?: RequestOptions): Promise<{ accepted: true }>
+  createRedemptionLink(attemptId: string, opts?: GuestRedemptionLinkOptions): Promise<{ readonly url: string }>
 }
 
 export type AppActorClient =
