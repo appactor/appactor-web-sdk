@@ -227,36 +227,37 @@ For Apple Pay, register each checkout host in Stripe **Payment Method Domains** 
 
 ## Automatic UTM attribution
 
-Automatic collection is off by default in every mode. Set `utm: true` to capture the current URL at client creation and send the last campaign with checkout. A new campaign replaces all previous fields together. A visit with no usable UTM values preserves the previous campaign.
+Automatic UTM attribution is **enabled by default** (`utm: true`) in every session mode. On each `checkout()` or `mountCheckout()` call, the SDK reads `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, and `utm_term` directly from `window.location.search`. It **never** writes UTM data to `sessionStorage`, `localStorage`, or cookies, and has no built-in consent gate.
 
-For consent-based collection, supply `canCollect`. If it returns `false` or throws, the SDK skips capture and reads and sends no UTM values at checkout, including explicit overrides. Connect the following handler to your consent manager and call `captureUtm()` after client-side route changes.
+Set `utm: false` to disable automatic URL reading. For multi-page funnels where the buyer lands on one page and checks out on another, extract campaign parameters on entry with the pure `readUtmParams()` helper, store them in your own state or storage, and pass them via `opts.utm`.
 
 ```ts
-import { createAppActor } from '@appactor/web'
+import { createAppActor, readUtmParams, type WebPackage } from '@appactor/web'
 
-let consent = false
 const appactor = createAppActor({
   publicKey: 'pk_...',
   environment: 'sandbox',
   session: 'guest',
-  utm: { canCollect: () => consent },
+  utm: false, // omit or set true to read window.location.search automatically
 })
 
-export function setCampaignConsent(allowed: boolean) {
-  consent = allowed
-  if (allowed) appactor.captureUtm()
-  else appactor.clearUtm()
+export function captureLandingUtm() {
+  return readUtmParams(window.location.search)
 }
 
-export function onRouteChange(url: URL) {
-  appactor.captureUtm(url)
-  return appactor.getUtm()
+export async function checkoutWithSavedUtm(pkg: WebPackage) {
+  const utm = captureLandingUtm()
+  return appactor.checkout(pkg, {
+    successUrl: `${window.location.origin}/redeem`,
+    cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
+    utm,
+  })
 }
 ```
 
-- `captureUtm(input?)` accepts a string, `URL` or `URLSearchParams` and defaults to the current page. `getUtm()` returns the saved campaign or `undefined`. `clearUtm()` removes it even after consent is withdrawn.
-- Storage defaults to `sessionStorage` with per-client memory fallback. For persistence across visits, set `storage: 'local'` inside the UTM config. Local storage uses `ttlDays` of 1–30 whole days (default 7).
-- `checkout(pkg, { utm: { source: 'newsletter' } })` replaces the entire campaign for one checkout when consent allows. Explicit values work even with automatic collection off. Pass `utm: null` to omit attribution for one checkout. Omitting the option or passing `undefined` uses automatic attribution when enabled.
+- `readUtmParams(search?)` accepts an optional search string, path, or full URL and defaults to `window.location.search`. It strips control characters, trims whitespace, caps values at 200 UTF-16 code units, and returns `undefined` when no usable UTM values are present.
+- `checkout(pkg, { utm: { source: 'newsletter' } })` replaces automatic lookup for one checkout, even when `utm: false` is configured.
+- Pass `utm: null` to suppress attribution for a single checkout. Omitting `utm` or passing `undefined` reads `window.location.search` automatically when `utm` is enabled.
 
 ## Setup Guides
 
@@ -286,7 +287,7 @@ export function onRouteChange(url: URL) {
 - `checkout(pkg, opts?)` — returns `{ attemptId, url, reused }`. The server sets `reused` when it returns an existing Stripe Checkout session. It defaults to `false` if omitted. In `guest` mode, check `storagePersisted` before redirecting. If false, the guest secret is only in memory and will be lost on navigation.
 - `mountCheckout(pkg, opts)` — starts [Embedded Checkout](#embedded-checkout) and returns an `EmbeddedCheckoutHandle`. Requires `returnUrl` in every session mode.
 - `getPendingCheckoutAttemptId()` — returns the pending ID for this tab or `null`. The SDK saves the ID in `sessionStorage`, scoped by session mode, Web key, environment and backend base path where applicable. Backend entries also record `account` (the default) or `guest`. An account switch or backend session expiry clears account checkouts and preserves explicit guest checkouts. With storage blocked, the ID lives in memory on this client. After navigating, use `resumeCheckout(attemptId)` if your app can recover the ID. A guest also needs the original session secret.
-- `resumeCheckout(opts?)` or `resumeCheckout(attemptId?, opts?)` — polls checkout status with visibility-aware backoff. Omitting the ID uses the pending checkout or raises `VALIDATION_ERROR` if none exists. All statuses except `pending_payment` clear the matching pending ID and still include `attemptId` for redemption. `retryAfterMs` is a hint for follow-up polling. Guest reads include `portalUrl` when configured. For a `claimed` checkout in `backend` or `direct` mode, the result includes `customerInfo` if the refresh succeeds.
+- `resumeCheckout(opts?)` or `resumeCheckout(attemptId?, opts?)` — polls checkout status with visibility-aware backoff. Omitting the ID uses the pending checkout or raises `VALIDATION_ERROR` if none exists. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so `/redeem` reloads and App Store round-trips can resume it (without repeating `checkout.completed`). Terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. `retryAfterMs` is a hint for follow-up polling. Guest reads include `portalUrl` when configured. For a `claimed` checkout in `backend` or `direct` mode, the result includes `customerInfo` if the refresh succeeds.
 - `createRedemptionLink(attemptId, opts?)` — returns `{ url }` for a guest purchase redemption link in `backend` and `guest` modes. Call only on explicit user action.
 - `requestRedemptionEmail(email, opts?)` — requests a guest activation email without requiring or minting a guest session in `guest` and `backend` modes. Returns `{ accepted: true }` when enabled. Backend mode requires the [BFF recovery route](./docs/backend-bff.md).
 - `getCustomerInfo(opts?)` — fetches entitlements. In `backend` mode, an explicit 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` clears the snapshot, including during `resumeCheckout()`. In `direct` mode these codes can trigger one forced token refresh. An unsigned direct 401 cannot clear the snapshot. `INVALID_API_KEY` never triggers a token refresh or clears the snapshot.

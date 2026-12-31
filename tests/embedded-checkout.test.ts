@@ -334,7 +334,7 @@ test('inline completion polls the explicit attempt, refreshes CustomerInfo and d
   const paths: string[] = []
   let body: unknown
   const client = createAppActor({
-    ...base, session: 'backend', utm: { canCollect: () => false },
+    ...base, session: 'backend', utm: false,
     async fetch(url, init) {
       paths.push(url)
       if (url.endsWith('/checkout')) {
@@ -354,7 +354,7 @@ test('inline completion polls the explicit attempt, refreshes CustomerInfo and d
   client.onCheckoutEvent(event => events.push(event))
   let complete!: () => void
   const handle = client.mountCheckout(pkg, {
-    returnUrl, mode: 'account', onComplete, utm: { source: 'blocked' },
+    returnUrl, mode: 'account', onComplete, utm: null,
     stripe: { async initEmbeddedCheckout(options) { complete = options.onComplete; return instance() } },
   })
   await handle.ready

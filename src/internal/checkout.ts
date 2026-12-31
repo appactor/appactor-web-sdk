@@ -8,6 +8,7 @@ import type {
   WebPackage,
   WebUtmParams,
 } from '../types.js'
+import { readUtmParams } from '../utm.js'
 import type { ClientCore } from './core.js'
 import { requestBackendJson, type HttpResponse } from './http.js'
 import { isPendingAttemptId } from './session-storage.js'
@@ -50,8 +51,8 @@ async function requestCheckout(
   const override = opts.utm
   let utm: WebUtmParams | undefined
   if (override === undefined) {
-    utm = core.utm.get()
-  } else if (override !== null && core.utm.canSend()) {
+    utm = core.config.utm ? readUtmParams() : undefined
+  } else if (override !== null) {
     utm = normalizeUtmParams(override)
   }
 

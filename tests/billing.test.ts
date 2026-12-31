@@ -1186,9 +1186,9 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
 
       const attempt = await client.resumeCheckout({ signal: new AbortController().signal })
       expect(attempt.status).toBe('claimable')
-      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      expect(client.getPendingCheckoutAttemptId()).toBe('att_guest_1')
       const completedKey = pendingKey.replace(':pending:', ':completed:')
-      expect([...storage.map.keys()]).toEqual([expectedKey, completedKey])
+      expect([...storage.map.keys()]).toEqual([expectedKey, pendingKey, completedKey])
       expect(storage.map.get(completedKey)).toBe('["att_guest_1"]')
       expect(checkoutEvents).toMatchObject([
         { type: 'checkout.completed', attemptId: 'att_guest_1', status: { status: 'claimable' } },
