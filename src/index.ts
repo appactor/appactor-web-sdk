@@ -19,6 +19,7 @@ export type {
   CheckoutAttempt,
   CheckoutAttemptStatus,
   CheckoutOptions,
+  CheckoutStatusResult,
   CustomerEntitlement,
   CustomerInfo,
   CustomerInfoListener,

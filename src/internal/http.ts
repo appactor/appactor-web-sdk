@@ -277,7 +277,8 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
         const parsedBody = parseJsonErrorBody(response.headers, bytes)
         const err = normalizeErrorResponse(response.status, parsedBody, response.headers)
         // Only an explicit BFF session failure can invalidate the backend cache.
-        if (response.status === 401 && errorSource(parsedBody)?.code === 'AUTH_REQUIRED') {
+        const code = errorSource(parsedBody)?.code
+        if (response.status === 401 && (code === 'AUTH_REQUIRED' || code === 'INVALID_IDENTITY_TOKEN')) {
           authRequiredResponses.add(err)
         }
         throw err

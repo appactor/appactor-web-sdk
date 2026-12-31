@@ -94,6 +94,11 @@ export interface CheckoutAttempt {
   readonly portalUrl?: string | null
 }
 
+export interface CheckoutStatusResult extends CheckoutAttempt {
+  /** Frozen snapshot from a successful customer refresh after a claimed checkout. */
+  readonly customerInfo?: CustomerInfo
+}
+
 type CustomerStore = 'stripe' | 'apple' | 'google' | 'promotional'
 
 export interface CustomerEntitlement {
@@ -225,7 +230,7 @@ interface BaseAppActorClient {
   /** Uses initialOfferings once unless forceRefresh is true. Otherwise fetches and verifies the signed catalog on each call. */
   getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult>
   /** Polls a checkout attempt until it leaves `pending_payment` or polling finishes. */
-  resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutAttempt>
+  resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
   /** Aborts in-flight requests and releases listeners for this client instance. */
   destroy(): void
 }
@@ -243,7 +248,7 @@ export interface BackendAppActorClient extends BaseAppActorClient, RedemptionEma
   createRedemptionLink(attemptId: string, opts?: BackendRedemptionLinkOptions): Promise<{ readonly url: string }>
   /** Fetches the current customer's entitlements and subscriptions and updates the snapshot. */
   getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo>
-  /** Returns a cloned copy of the latest cached customer info, or `null` if unavailable. */
+  /** Returns the same frozen snapshot until refreshed or cleared, or `null` if unavailable. */
   getCustomerInfoSnapshot(): CustomerInfo | null
   /** Subscribes to customer info updates (including `null` when cleared) and returns an unsubscribe function. */
   onCustomerInfoChanged(listener: CustomerInfoListener): () => void
@@ -257,7 +262,7 @@ export interface DirectAppActorClient extends BaseAppActorClient {
   checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<{ readonly attemptId: string; readonly url: string }>
   /** Fetches the current customer's entitlements and subscriptions and updates the snapshot. */
   getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo>
-  /** Returns a cloned copy of the latest cached customer info, or `null` if unavailable. */
+  /** Returns the same frozen snapshot until refreshed or cleared, or `null` if unavailable. */
   getCustomerInfoSnapshot(): CustomerInfo | null
   /** Subscribes to customer info updates (including `null` when cleared) and returns an unsubscribe function. */
   onCustomerInfoChanged(listener: CustomerInfoListener): () => void
@@ -267,8 +272,13 @@ export interface DirectAppActorClient extends BaseAppActorClient {
 
 export interface GuestAppActorClient extends BaseAppActorClient, RedemptionEmailClient {
   readonly session: 'guest'
-  /** Creates a Stripe Checkout session for the given package and returns its attempt ID and URL. */
-  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<{ readonly attemptId: string; readonly url: string }>
+  /** Creates a Stripe Checkout session and reports whether this tab can recover the guest session. */
+  checkout(pkg: WebPackage, opts?: BrowserCheckoutOptions): Promise<{
+    readonly attemptId: string
+    readonly url: string
+    /** False when the guest secret is only in memory and will be lost on redirect. */
+    readonly storagePersisted: boolean
+  }>
   /** Creates a redemption link for a claimable guest checkout attempt (call only on user action). */
   createRedemptionLink(attemptId: string, opts?: GuestRedemptionLinkOptions): Promise<{ readonly url: string }>
 }

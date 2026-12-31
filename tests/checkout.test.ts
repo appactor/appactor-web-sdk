@@ -246,20 +246,17 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     await client.createRedemptionLink('att_01:x', { regenerate: true })
     expect(JSON.parse(seen[4].body!)).toEqual({ regenerate: true })
 
-    // 4. getCustomerInfo() commits cloned snapshot and emits onCustomerInfoChanged
+    // 4. getCustomerInfo() and listeners share the committed snapshot
     const events: Array<CustomerInfo | null> = []
-    client.onCustomerInfoChanged((info) => {
-      if (info) {
-        Object.assign(info.entitlements[0], { isActive: false })
-      }
-      events.push(info)
-    })
+    client.onCustomerInfoChanged((info) => events.push(info))
     const info = await client.getCustomerInfo()
     expect(seen[5].url).toBe('/api/billing/entitlements')
     expect(seen[5].method).toBe('GET')
     expect(seen[5].credentials).toBe('same-origin')
     expect(seen[5].headers.get('X-AppActor-CSRF')).toBe('1')
-    Object.assign(info.entitlements[0], { isActive: false })
+    expect(() => Object.assign(info.entitlements[0], { isActive: false })).toThrow(TypeError)
+    expect(events[0]).toBe(info)
+    expect(client.getCustomerInfoSnapshot()).toBe(info)
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(client.getCustomerInfoSnapshot()?.entitlements[0].isActive).toBe(true)
     expect(events).toHaveLength(1)
@@ -642,6 +639,25 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
 })
 
 describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
+  for (const code of ['AUTH_REQUIRED', 'INVALID_IDENTITY_TOKEN', 'INVALID_API_KEY']) {
+    test(`backend 401 ${code} only clears the snapshot for session failures`, async () => {
+      const client = createAppActor({
+        publicKey: 'pk_sandbox_123',
+        environment: 'sandbox',
+        session: 'backend',
+        initialCustomerInfo: makeCustomerInfo(),
+        fetch: async () => jsonResponse({ code }, 401),
+      })
+      const initial = client.getCustomerInfoSnapshot()
+      const events: Array<CustomerInfo | null> = []
+      client.onCustomerInfoChanged((info) => events.push(info))
+
+      await expect(client.resumeCheckout('att_401')).rejects.toMatchObject({ code, status: 401 })
+      expect(client.getCustomerInfoSnapshot()).toBe(code === 'INVALID_API_KEY' ? initial : null)
+      expect(events).toEqual(code === 'INVALID_API_KEY' ? [] : [null])
+    })
+  }
+
   test('stops immediately on claimable, claimed, failed, and expired without calling redemption-link', async () => {
     for (const status of ['claimable', 'claimed', 'failed', 'expired'] as const) {
       const urls: string[] = []

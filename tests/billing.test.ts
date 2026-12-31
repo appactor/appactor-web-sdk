@@ -391,6 +391,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
 
       const attempt = await client.resumeCheckout('att_direct_1')
       expect(attempt.status).toBe('claimed')
+      expect(attempt.customerInfo).toBe(client.getCustomerInfoSnapshot()!)
       expect(seen[1].url).toBe(`${API_BASE}/v1/billing/me/checkout/sessions/att_direct_1?environment=sandbox`)
       expect(seen[2].url).toBe(`${API_BASE}/v1/billing/me/entitlements?environment=sandbox`)
       expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
@@ -934,6 +935,7 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         locale: 'de-DE',
       })
       expect(checkout.attemptId).toBe('att_guest_1')
+      expect(checkout.storagePersisted).toBe(true)
       expect(seen[0].body).toMatchObject({
         customerEmail: 'guest@example.com',
         locale: 'de-DE',
@@ -993,10 +995,41 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       const attempt2 = await client2.resumeCheckout('att_guest_1')
       expect(reusedAuth).toBe(`Bearer ${guestSecret}`)
       expect(attempt2.portalUrl).toBeNull()
+
+      storage.map.clear()
+      expect((await client.checkout(SAMPLE_PKG)).storagePersisted).toBe(false)
     } finally {
       storage.restore()
       restoreLocation()
       restoreBrowser()
+    }
+  })
+
+  test('checkout reports memory-only guest sessions when storage access or writes fail', async () => {
+    const kp = makeEd25519KeyPair()
+    for (const behavior of [{ throwOnAccess: true }, { throwOnWrite: true }]) {
+      const restoreBrowser = installFakeBrowserGlobals()
+      const storage = installFakeSessionStorage(behavior)
+      try {
+        const client = createInternalAppActor({
+          publicKey: PK,
+          environment: 'sandbox',
+          session: 'guest',
+          signingPublicKey: kp.publicKeyBase64,
+          fetch: async (input, init) => signedJsonResponse(kp, input, init, {
+            data: { attemptId: 'att_mem', url: 'https://checkout.stripe.com/c/pay/guest' },
+          }),
+        })
+        const result = await client.checkout(SAMPLE_PKG, {
+          successUrl: 'https://example.com/success',
+          cancelUrl: 'https://example.com/cancel',
+        })
+        expect(result.storagePersisted).toBe(false)
+        expect(storage.map.size).toBe(0)
+      } finally {
+        storage.restore()
+        restoreBrowser()
+      }
     }
   })
 
@@ -1370,6 +1403,29 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
 })
 
 describe('request-bound Ed25519 response signing verification', () => {
+  test('missing crypto.subtle gives secure-context guidance for catalog and billing requests', async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} })
+    try {
+      const client = createAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'guest',
+        fetch: async () => { throw new Error('Unexpected request without WebCrypto') },
+      })
+      const expected = {
+        code: 'VALIDATION_ERROR',
+        message: expect.stringMatching(/crypto\.subtle.*HTTPS.*localhost/),
+        retryable: false,
+      }
+      await expect(client.getOfferings()).rejects.toMatchObject(expected)
+      await expect(client.requestRedemptionEmail('buyer@example.com')).rejects.toMatchObject(expected)
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'crypto', original)
+      else delete (globalThis as { crypto?: unknown }).crypto
+    }
+  })
+
   test('rejects tampered body, wrong nonce, missing header, stale timestamp, wrong status/apiKey, and wrong key with SIGNATURE_INVALID', async () => {
     const kp = makeEd25519KeyPair()
     const rogueKp = makeEd25519KeyPair()

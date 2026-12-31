@@ -22,12 +22,12 @@ function monotonicMs(): number {
   return Date.now()
 }
 
-export function cloneCustomerInfo(info: CustomerInfo): CustomerInfo {
-  return {
+function createCustomerInfoSnapshot(info: CustomerInfo): CustomerInfo {
+  return Object.freeze({
     ...info,
-    entitlements: info.entitlements.map((ent) => ({ ...ent })),
-    subscriptions: info.subscriptions.map((sub) => ({ ...sub })),
-  }
+    entitlements: Object.freeze(info.entitlements.map((ent) => Object.freeze({ ...ent }))),
+    subscriptions: Object.freeze(info.subscriptions.map((sub) => Object.freeze({ ...sub }))),
+  })
 }
 
 function areArraysEqual<T>(
@@ -104,7 +104,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
   let customerInfoSeq = 0
   let latestCommittedInfoSeq = 0
   let customerInfo: CustomerInfo | null = config.initialCustomerInfo
-    ? cloneCustomerInfo(config.initialCustomerInfo)
+    ? createCustomerInfoSnapshot(config.initialCustomerInfo)
     : null
   const activeControllers = new Set<AbortController>()
   const epochAgnosticControllers = new Set<AbortController>()
@@ -205,7 +205,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     },
 
     getCustomerInfoSnapshot(): CustomerInfo | null {
-      return customerInfo ? cloneCustomerInfo(customerInfo) : null
+      return customerInfo
     },
 
     nextCustomerInfoSeq(): number {
@@ -221,8 +221,11 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return true
       }
       latestCommittedInfoSeq = seq
-      const snapshot = cloneCustomerInfo(next)
-      const changed = customerInfo === null || !isCustomerInfoEqual(customerInfo, snapshot)
+      const changed = customerInfo === null || !isCustomerInfoEqual(customerInfo, next)
+      if (!changed && customerInfo?.fetchedAt === next.fetchedAt) {
+        return true
+      }
+      const snapshot = createCustomerInfoSnapshot(next)
       customerInfo = snapshot
       if (!changed) {
         return true
@@ -235,7 +238,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
           continue
         }
         try {
-          listener(cloneCustomerInfo(snapshot))
+          listener(snapshot)
         } catch {
           // Isolate subscriber errors so remaining listeners and callers proceed.
         }

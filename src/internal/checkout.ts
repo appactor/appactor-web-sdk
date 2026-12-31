@@ -8,6 +8,7 @@ import type {
   CheckoutAttempt,
   CheckoutAttemptStatus,
   CheckoutOptions,
+  CheckoutStatusResult,
   CustomerEntitlement,
   CustomerInfo,
   CustomerSubscription,
@@ -758,7 +759,7 @@ export async function resumeCheckoutAttempt(
   core: ClientCore,
   attemptId: string,
   opts?: ResumeCheckoutOptions,
-): Promise<CheckoutAttempt> {
+): Promise<CheckoutStatusResult> {
   core.assertActive(opts?.signal)
   assertSessionAllowed(core, 'resumeCheckout()', ['backend', 'direct', 'guest'])
   let pollEpoch = core.getEpoch()
@@ -774,11 +775,9 @@ export async function resumeCheckoutAttempt(
     let requestId: string | null
     try {
       if (core.config.session === 'backend') {
-        const res = await core.http.requestJson<unknown>({
+        const res = await requestBackendJson<unknown>(core, pollEpoch, core.nextCustomerInfoSeq(), {
           url: `${core.config.basePath}/checkout/${encodedId}`,
           method: 'GET',
-          credentials: 'same-origin',
-          csrf: true,
           signal: opts?.signal,
         })
         assertStillActive(core, pollEpoch, opts?.signal, res.requestId)
@@ -847,7 +846,8 @@ export async function resumeCheckoutAttempt(
           refreshController.abort(createAbortedError(null, 'Customer info refresh timed out.'))
         }, refreshTimeoutMs)
         try {
-          await fetchCustomerInfo(core, { signal: combined.signal }).catch(() => undefined)
+          const customerInfo = await fetchCustomerInfo(core, { signal: combined.signal }).catch(() => undefined)
+          if (customerInfo) return { ...latest, customerInfo }
         } finally {
           clearTimeout(timerId)
           combined.cleanup()

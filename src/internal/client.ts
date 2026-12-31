@@ -4,8 +4,8 @@ import type {
   AppActorClientConfig,
   BackendAppActorClient,
   BackendAppActorConfig,
-  CheckoutAttempt,
   CheckoutOptions,
+  CheckoutStatusResult,
   CustomerInfo,
   CustomerInfoListener,
   DirectAppActorClient,
@@ -49,11 +49,7 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       return fetchWebOfferings(core, opts)
     },
 
-    checkout(pkg: WebPackage, opts?: CheckoutOptions) {
-      return startCheckout(core, pkg, opts)
-    },
-
-    resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutAttempt> {
+    resumeCheckout(attemptId: string, opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult> {
       return resumeCheckoutAttempt(core, attemptId, opts)
     },
 
@@ -72,6 +68,10 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
     requestGuestRedemptionEmail(core, email, opts)
 
   const customerMethods = {
+    checkout(pkg: WebPackage, opts?: CheckoutOptions) {
+      return startCheckout(core, pkg, opts)
+    },
+
     getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo> {
       return fetchCustomerInfo(core, opts)
     },
@@ -112,6 +112,10 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   const client: GuestAppActorClient = {
     session: 'guest',
     ...base,
+    async checkout(pkg, opts) {
+      const result = await startCheckout(core, pkg, opts)
+      return { ...result, storagePersisted: core.billing.isGuestSecretPersisted() }
+    },
     createRedemptionLink,
     requestRedemptionEmail,
   }
