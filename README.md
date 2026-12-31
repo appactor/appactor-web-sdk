@@ -22,7 +22,7 @@ Copy the Web app's publishable key (`pk_...`) from **SDK & keys**. Use the key a
 
 ## Quick Start
 
-Choose one session mode. Initialize the client on both the pricing page and the return page with the same configuration. Start checkout from a buy button and resume it on the success route. Register the exact callback URLs for each environment in the Dashboard. The SDK tracks the attempt across same-tab redirects, so keep the URLs fixed. Call `appactor.destroy()` when you dispose of the client.
+Choose one session mode. The examples below use Stripe-hosted Checkout. All three modes also support [Embedded Checkout](#embedded-checkout). Initialize the client on both the pricing page and the return page with the same configuration. Register the exact callback URLs for each environment in the Dashboard. The SDK tracks the attempt across same-tab redirects, so keep the URLs fixed. Call `appactor.destroy()` when you dispose of the client.
 
 ### `backend` mode (Merchant BFF)
 
@@ -171,6 +171,60 @@ export async function recoverByEmail(email: string) {
 // Call appactor.destroy() on unmount / teardown.
 ```
 
+## Embedded Checkout
+
+Call `mountCheckout()` from a buy action in the browser. Register the absolute `returnUrl` under **Allowed redirect URLs** even if you expect cards to finish inline. Use the same origin and tab so the return page can recover the AppActor attempt. For `backend`, implement the [embedded BFF contract](./docs/backend-bff.md#embedded-checkout-contract) first. For `guest`, see [how to check storage before mounting](./docs/guest.md#embedded-guest-checkout).
+
+This example uses the account client from the backend quick start. For `direct`, use your direct client and omit `mode`.
+
+```ts
+import type { BackendAppActorClient, EmbeddedCheckoutHandle, StripeLike, WebPackage } from '@appactor/web'
+
+export function showCheckout(
+  appactor: BackendAppActorClient,
+  pkg: WebPackage,
+  container: HTMLElement,
+  scriptNonce?: string,
+  stripe?: StripeLike,
+): EmbeddedCheckoutHandle {
+  return appactor.mountCheckout(pkg, {
+    mode: 'account',
+    returnUrl: `${window.location.origin}/pricing?checkout=return`,
+    redirectOnCompletion: 'if_required',
+    container,
+    scriptNonce,
+    stripe,
+    onComplete: () => { container.hidden = true },
+  })
+}
+
+// Run on /pricing?checkout=return with the same client configuration.
+export async function resumeOnReturn(appactor: BackendAppActorClient) {
+  if (appactor.getPendingCheckoutAttemptId()) return appactor.resumeCheckout()
+}
+```
+
+`mountCheckout()` returns an **`EmbeddedCheckoutHandle` synchronously**. Keep the handle so you can cancel setup if the component disappears.
+
+| Member | When to use it |
+| --- | --- |
+| `await handle.ready` | Wait for Stripe initialization and automatic mounting if you supplied `container`. Resolves to `{ attemptId, checkoutSessionId, reused }` plus `storagePersisted` for guest sessions. Handle setup errors here. |
+| `await handle.mount(target)` | Attach later or move the form. Both `target` and `container` accept a CSS selector or an element attached to the document. |
+| `await handle.unmount()` | Detach temporarily. Call `mount()` again to reuse the instance. |
+| `await handle.destroy()` | Cancel setup and release Stripe on teardown or before starting another checkout. Safe to repeat. Only one instance can be active across clients. |
+
+### Inline completion and redirects
+
+Subscribe to [checkout events](#checkout-events) before mounting. With the default `redirectOnCompletion: 'if_required'`, cards can finish inline. When Stripe signals completion, the SDK automatically polls the attempt through `resumeCheckout()` and then calls your optional `onComplete` UI callback. The callback can run even if polling failed or payment is still pending. Use `checkout.completed` or a confirmed status for fulfillment and check entitlements before granting access. Retry with `resumeCheckout(attemptId)` if needed.
+
+Methods such as iDEAL can take the buyer away from the page. With `'always'`, Stripe redirects after completion even for cards. In either redirect flow, run `resumeCheckout()` on `returnUrl` as shown above. The SDK uses the saved AppActor attempt ID, so you can leave `{CHECKOUT_SESSION_ID}` out of the URL.
+
+### Stripe.js, Apple Pay and CSP
+
+The SDK loads Stripe.js from `https://js.stripe.com/v3` only for Embedded Checkout. Pass an initialized `stripe` instance to skip injection or `scriptNonce` to set the nonce on the injected script. Do not pin Stripe.js with Subresource Integrity (SRI). The SDK keeps the session `clientSecret` strictly in memory and excludes it from the handle and events.
+
+For Apple Pay, register each checkout host in Stripe **Payment Method Domains** and serve the verification file at `/.well-known/apple-developer-merchantid-domain-association` when requested. Merge `script-src https://js.stripe.com`, `frame-src https://checkout.stripe.com https://js.stripe.com` and `connect-src https://api.stripe.com` into your CSP. See [domain verification and CSP](./docs/backend-bff.md#apple-pay-and-content-security-policy) for additional sources including 3D Secure.
+
 ## Automatic UTM attribution
 
 Automatic collection is off by default in every mode. Set `utm: true` to capture the current URL at client creation and send the last campaign with checkout. A new campaign replaces all previous fields together. A visit with no usable UTM values preserves the previous campaign.
@@ -230,6 +284,7 @@ export function onRouteChange(url: URL) {
 - `WebPackage` fields — includes `productType` (`'subscription' | 'non_consumable'`), `trialPeriodDays` (`number | null`), and `allowPromotionCodes` (`boolean`), with defaults for omitted metadata.
 - `getOfferings(opts?)` — uses `initialOfferings` once if supplied. Pass `{ forceRefresh: true }` to discard that seed. Every call without a seed fetches and verifies the signed catalog.
 - `checkout(pkg, opts?)` — returns `{ attemptId, url, reused }`. The server sets `reused` when it returns an existing Stripe Checkout session. It defaults to `false` if omitted. In `guest` mode, check `storagePersisted` before redirecting. If false, the guest secret is only in memory and will be lost on navigation.
+- `mountCheckout(pkg, opts)` — starts [Embedded Checkout](#embedded-checkout) and returns an `EmbeddedCheckoutHandle`. Requires `returnUrl` in every session mode.
 - `getPendingCheckoutAttemptId()` — returns the pending ID for this tab or `null`. The SDK saves only the ID in the pending entry in `sessionStorage`, scoped by session mode, Web key, environment and backend base path where applicable. A detected account change clears the pending ID. With storage blocked, the ID lives in memory on this client. After navigating, use `resumeCheckout(attemptId)` if your app can recover the ID. A guest also needs the original session secret.
 - `resumeCheckout(opts?)` or `resumeCheckout(attemptId?, opts?)` — polls checkout status with visibility-aware backoff. Omitting the ID uses the pending checkout or raises `VALIDATION_ERROR` if none exists. All statuses except `pending_payment` clear the matching pending ID and still include `attemptId` for redemption. `retryAfterMs` is a hint for follow-up polling. Guest reads include `portalUrl` when configured. For a `claimed` checkout in `backend` or `direct` mode, the result includes `customerInfo` if the refresh succeeds.
 - `createRedemptionLink(attemptId, opts?)` — returns `{ url }` for a guest purchase redemption link in `backend` and `guest` modes. Call only on explicit user action.
@@ -301,7 +356,7 @@ bun run verify
 
 ## Versioning
 
-Releases follow strict `0.0.z` versioning: future releases only increment the patch digit (`0.0.6`, `0.0.7`, ...). Minor and major version numbers remain `0`.
+Releases follow strict `0.0.z` versioning. Each release increments the patch by one (`0.0.7`, `0.0.8`, ...). Minor and major version numbers remain `0`.
 
 ## License
 

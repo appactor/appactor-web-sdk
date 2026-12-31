@@ -31,7 +31,7 @@ Use `session: 'guest'` for no-login web purchases against `/v1/billing/guest/*`,
 Under **Dashboard → App → Stripe policies → Web checkout**, configure these settings separately for **Production** and **Sandbox**:
 
 - **Allowed redirect URLs** — exact full callback URLs required:
-  - Every `successUrl` and `cancelUrl` must match an entry in **Allowed redirect URLs** character-for-character — including scheme, host, port (if non-default), path, and query string (e.g. `https://example.com/pricing?checkout=cancelled`, **not** just the bare origin `https://example.com`). No fragments (`#`), credentials, or wildcards (`*`). Otherwise the API rejects the request with `400 VALIDATION_ERROR`.
+  - Register the hosted `successUrl` and `cancelUrl` or the embedded `returnUrl` exactly, including scheme, host, port, path and query string. No fragments, credentials or wildcards. The examples use `/redeem` for both hosted success and embedded returns.
   - **`bounceBaseUrl`:** Must be in the app's Dashboard **Allowed redirect URLs** (checked against an exact allowlisted entry or matching origin; register the exact `bounceBaseUrl` URL explicitly per environment). For iOS Safari Universal Links, use a dedicated allowlisted subdomain such as `https://go.example.com/redeem`, since Safari keeps same-origin navigations in-browser instead of opening the app.
   - Production requires non-loopback `https://` URLs; Sandbox allows `https://` or loopback `http://` (`localhost`, `*.localhost`, `127.0.0.1`, `::1`, `[::1]`).
   - Example entries to register per environment:
@@ -77,6 +77,50 @@ export async function startGuestCheckout() {
 ```
 
 The SDK saves the pending `attemptId` for this tab. The guest-only `storagePersisted` flag describes the **guest secret**. If it is false, navigating away loses that secret. An explicit attempt ID alone cannot restore the session. Offer email recovery if enabled.
+
+### Embedded guest checkout
+
+Use the same guest client and [Stripe.js, Apple Pay and CSP setup](./backend-bff.md#apple-pay-and-content-security-policy). Omit `container` to check `handle.ready` before displaying the form. Even with `'if_required'`, the buyer might choose a redirect method. This example stops if the guest secret would be lost on navigation. The Stripe `clientSecret` always stays in memory, independent of `storagePersisted`.
+
+```ts
+export async function showGuestCheckout(container: HTMLElement, redeemButton: HTMLButtonElement) {
+  const { currentOffering } = await appactor.getOfferings()
+  const pkg = currentOffering?.packages[0]
+  if (!pkg) return
+
+  redeemButton.hidden = true
+  const handle = appactor.mountCheckout(pkg, {
+    returnUrl: `${window.location.origin}/redeem`,
+    redirectOnCompletion: 'if_required',
+  })
+  const { attemptId, storagePersisted } = await handle.ready
+  if (!storagePersisted) {
+    await handle.destroy()
+    throw new Error('Allow session storage to keep your guest session during checkout.')
+  }
+
+  const unsubscribe = appactor.onCheckoutEvent(event => {
+    if (event.attemptId !== attemptId || event.type !== 'checkout.completed') return
+    if (event.status.redemptionEligible) {
+      redeemButton.hidden = false
+      redeemButton.onclick = () => redeem(attemptId)
+    }
+  })
+  async function dispose() {
+    unsubscribe()
+    await handle.destroy()
+  }
+  try {
+    await handle.mount(container)
+    return dispose
+  } catch (error) {
+    await dispose()
+    throw error
+  }
+}
+```
+
+Call the returned `dispose()` on teardown. Inline completion triggers automatic status polling. The example uses the confirmed event and the `redeem()` helper below to offer Web2App activation on a click. The optional `onComplete` callback alone cannot establish eligibility. For redirect methods or `redirectOnCompletion: 'always'`, use the same `handleCheckoutReturn()` below on `/redeem`. To retrieve the portal URL after inline completion, call `resumeCheckout(attemptId)` with the ID from `ready`.
 
 ## 3. Resume Checkout & Show Portal / Redemption Action
 
