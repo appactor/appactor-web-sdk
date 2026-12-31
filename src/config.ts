@@ -9,6 +9,7 @@ import type {
   CustomerInfo,
   DirectAppActorConfig,
   WebOfferingsResult,
+  WebUtmConfig,
 } from './types.js'
 
 export const DEFAULT_BASE_PATH = '/api/billing'
@@ -34,6 +35,11 @@ export interface NormalizedConfig {
   readonly basePath: string
   readonly apiBaseUrl: string
   readonly timeoutMs: number
+  readonly utm: false | {
+    readonly storage: 'session' | 'local'
+    readonly ttlDays: number
+    readonly canCollect?: () => boolean
+  }
   readonly customFetch?: (input: string, init?: RequestInit) => Promise<Response>
   readonly getToken?: DirectAppActorConfig['getToken']
   readonly initialOfferings: WebOfferingsResult | null
@@ -170,6 +176,25 @@ function normalizeTimeoutMs(raw: number | undefined): number {
   return raw
 }
 
+function normalizeUtm(raw: AppActorClientConfig['utm']): NormalizedConfig['utm'] {
+  if (raw === undefined || raw === false) return false
+  if (raw !== true && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
+    throw configError('VALIDATION_ERROR', 'utm must be a boolean or a configuration object.')
+  }
+  const options: WebUtmConfig = raw === true ? {} : raw
+  const { storage = 'session', ttlDays = 7, canCollect } = options
+  if (storage !== 'session' && storage !== 'local') {
+    throw configError('VALIDATION_ERROR', "utm.storage must be 'session' or 'local'.")
+  }
+  if (!Number.isInteger(ttlDays) || ttlDays < 1 || ttlDays > 30) {
+    throw configError('VALIDATION_ERROR', 'utm.ttlDays must be an integer between 1 and 30.')
+  }
+  if (canCollect !== undefined && typeof canCollect !== 'function') {
+    throw configError('VALIDATION_ERROR', 'utm.canCollect must be a function.')
+  }
+  return { storage, ttlDays, canCollect }
+}
+
 export function validateConfig(
   config: AppActorClientConfig,
   signingOverrides?: SigningKeyOverrides,
@@ -229,6 +254,7 @@ export function validateConfig(
     basePath: normalizeBasePath(basePath),
     apiBaseUrl: normalizeApiBaseUrl(config.apiBaseUrl),
     timeoutMs: normalizeTimeoutMs(config.timeoutMs),
+    utm: normalizeUtm(config.utm),
     ...(config.fetch !== undefined ? { customFetch: config.fetch } : {}),
     ...(getToken !== undefined ? { getToken } : {}),
     ...(signingKeys !== undefined ? { signingKeys } : {}),

@@ -283,7 +283,7 @@ function resolveIdempotencyKey(raw: string | undefined): string {
 }
 
 function normalizeUtmParams(raw: unknown): WebUtmParams | undefined {
-  if (raw === undefined) {
+  if (raw === null) {
     return undefined
   }
   if (!isPlainObject(raw)) {
@@ -690,7 +690,8 @@ export async function startCheckout(
     rawOpts?.locale !== undefined
       ? requireNonEmptyString(rawOpts.locale, 'locale')
       : undefined
-  const utm = normalizeUtmParams(rawOpts?.utm)
+  const override = rawOpts?.utm
+  const utm = override === undefined ? core.utm.get() : normalizeUtmParams(override)
 
   if (core.config.session === 'backend') {
     if (rawOpts?.mode !== undefined && rawOpts.mode !== 'account' && rawOpts.mode !== 'guest') {

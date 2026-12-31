@@ -49,6 +49,15 @@ export interface WebUtmParams {
   readonly term?: string
 }
 
+export interface WebUtmConfig {
+  /** Defaults to session storage. Both modes fall back to per-client memory. */
+  storage?: 'session' | 'local'
+  /** Local storage lifetime in whole days (1..30, default 7). */
+  ttlDays?: number
+  /** Checked on every capture and read, including automatic checkout attribution. */
+  canCollect?: () => boolean
+}
+
 export interface WebPackage {
   readonly offeringKey: string
   readonly lookupKey: string
@@ -159,6 +168,8 @@ export interface CustomerInfo {
 interface BaseAppActorClientConfig {
   publicKey: string
   environment: AppActorEnvironment
+  /** Opt in to last non-direct UTM capture on creation and automatic checkout attribution. */
+  utm?: boolean | WebUtmConfig
   apiBaseUrl?: string
   fetch?: (input: string, init?: RequestInit) => Promise<Response>
   /** Per-request HTTP timeout in milliseconds covering fetch and body read (default 15000, range 100..300000). */
@@ -203,7 +214,8 @@ interface BaseCheckoutOptions extends RequestOptions {
   idempotencyKey?: string
   customerEmail?: string
   locale?: string
-  utm?: WebUtmParams | undefined
+  /** Replaces captured UTM for this checkout. Pass null to omit attribution. */
+  utm?: WebUtmParams | null | undefined
 }
 
 export interface BackendCheckoutOptions extends BaseCheckoutOptions {
@@ -253,6 +265,12 @@ export type PortalOptions = BackendPortalOptions | DirectPortalOptions
 export type CustomerInfoListener = (info: CustomerInfo | null) => void
 
 interface BaseAppActorClient {
+  /** Captures a new campaign when enabled. Defaults to the current URL and preserves direct visits. */
+  captureUtm(input?: string | URL | URLSearchParams): WebUtmParams | undefined
+  /** Returns the unexpired campaign when collection is allowed. */
+  getUtm(): WebUtmParams | undefined
+  /** Clears the captured campaign from memory and storage even after consent is revoked. */
+  clearUtm(): void
   /** Listens for checkout activity on this client and returns an unsubscribe function. */
   onCheckoutEvent(listener: CheckoutEventListener): () => void
   /** Uses initialOfferings once unless forceRefresh is true. Otherwise fetches and verifies the signed catalog on each call. */

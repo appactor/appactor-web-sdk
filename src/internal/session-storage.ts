@@ -28,7 +28,7 @@ export function isPendingAttemptId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value)
 }
 
-function checkoutScope({ session, publicKey, environment, basePath }: NormalizedConfig): string {
+export function storageScope({ session, publicKey, environment, basePath }: NormalizedConfig): string {
   const scope = session === 'backend' ? `${publicKey}\n${basePath}` : publicKey
   return `${session}:${scopeHash(scope)}:${environment}`
 }
@@ -36,7 +36,7 @@ function checkoutScope({ session, publicKey, environment, basePath }: Normalized
 const HISTORY_LIMIT = 50
 
 export function createCheckoutHistory(config: NormalizedConfig) {
-  const scope = checkoutScope(config)
+  const scope = storageScope(config)
   const seen = new Set<string>()
 
   return {
@@ -71,7 +71,7 @@ export function createCheckoutHistory(config: NormalizedConfig) {
 }
 
 export function createPendingCheckout(config: NormalizedConfig) {
-  const key = `appactor:pending:${checkoutScope(config)}`
+  const key = `appactor:pending:${storageScope(config)}`
   let memory: string | null = null
   let memoryOnly = false
 
