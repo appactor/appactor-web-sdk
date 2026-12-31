@@ -39,7 +39,7 @@ function getSubtle(): SubtleCrypto | undefined {
 }
 
 function signatureError(
-  requestId: string,
+  requestId: string | null,
   reason: string,
   message = 'Response signature verification failed.',
 ): AppActorError {
@@ -59,7 +59,7 @@ export function randomHexBytes(byteCount: number): string {
       code: 'VALIDATION_ERROR',
       message: 'WebCrypto getRandomValues is unavailable in this runtime.',
       retryable: false,
-      requestId: 'client_crypto_unavailable',
+      requestId: null,
     })
   }
   return bytesToHex(c.getRandomValues(new Uint8Array(byteCount)))
@@ -105,7 +105,7 @@ export function buildEd25519Spki(rawPublicKey: Uint8Array): Uint8Array<ArrayBuff
 export async function sha256Hex(value: Uint8Array | string): Promise<string> {
   const subtle = getSubtle()
   if (!subtle) {
-    throw signatureError('unknown', 'crypto_unavailable', 'WebCrypto SubtleCrypto is unavailable.')
+    throw signatureError(null, 'crypto_unavailable', 'WebCrypto SubtleCrypto is unavailable.')
   }
   const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value
   const digest = await subtle.digest('SHA-256', toArrayBuffer(bytes))
@@ -268,7 +268,7 @@ export async function verifyEd25519(
 ): Promise<boolean> {
   const subtle = getSubtle()
   if (!subtle) {
-    throw signatureError('unknown', 'crypto_unavailable', 'WebCrypto SubtleCrypto is unavailable.')
+    throw signatureError(null, 'crypto_unavailable', 'WebCrypto SubtleCrypto is unavailable.')
   }
   if (signature.length !== ED25519_SIGNATURE_BYTES || rawPublicKey.length !== ED25519_PUBLIC_KEY_BYTES) {
     return false
@@ -307,7 +307,7 @@ async function resolveSigningKey(
   keyId: string | null,
   signingKeys: Readonly<Record<string, string>> | undefined,
   signingPublicKey: string | undefined,
-  requestId: string,
+  requestId: string | null,
 ): Promise<{ base64: string; raw: Uint8Array }> {
   const hasCustomKeyring = signingKeys !== undefined
   const hasCustomFallback = signingPublicKey !== undefined
@@ -370,7 +370,7 @@ function readUInt64BE(bytes: Uint8Array, offset: number): bigint {
 async function verifyV2Blob(params: {
   blob: Uint8Array
   payload: Uint8Array
-  requestId: string
+  requestId: string | null
   nowSeconds: number
   certExpiryFloorSeconds?: number
   signingRootPublicKey?: string
@@ -434,7 +434,7 @@ async function verifySignaturePayload(params: {
   signatureBytes: Uint8Array
   payload: Uint8Array
   headers: Headers
-  requestId: string
+  requestId: string | null
   nowSeconds: number
   certExpiryFloorSeconds?: number
   signingKeys?: Readonly<Record<string, string>>
@@ -476,7 +476,7 @@ async function verifySignaturePayload(params: {
   }
 }
 
-function decodeSignatureBlob(signature: string, requestId: string): Uint8Array {
+function decodeSignatureBlob(signature: string, requestId: string | null): Uint8Array {
   const bytes = decodeBase64(signature)
   if (!bytes || (bytes.length !== ED25519_SIGNATURE_BYTES && bytes.length !== V2_BLOB_BYTES)) {
     throw signatureError(requestId, 'signature_malformed')
@@ -490,7 +490,7 @@ export interface VerifyCatalogInput {
   body: Uint8Array
   pkHash: string
   canonicalTarget: string
-  requestId: string
+  requestId: string | null
   signingKeys?: Readonly<Record<string, string>>
   signingPublicKey?: string
   signingRootPublicKey?: string
@@ -569,7 +569,7 @@ export interface VerifyNonceInput {
   headers: Headers
   body: Uint8Array
   expectedNonce: string
-  requestId: string
+  requestId: string | null
   apiKey?: string
   method?: string
   url?: string

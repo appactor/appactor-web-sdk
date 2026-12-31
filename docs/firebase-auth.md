@@ -15,7 +15,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 - **No emulator tokens:** Unsigned or Firebase Auth Emulator tokens are rejected by AppActor verification.
 - **No anonymous users:** `firebase.sign_in_provider !== 'anonymous'` is required. Anonymous Firebase accounts cannot purchase in `direct` mode; route unauthenticated buyers to [`session: 'guest'`](./guest.md).
 - **Token refresh:** Short-lived ID tokens are refreshed automatically through `getToken()`.
-- **Fail closed:** Returning `null` or an invalid token throws `AUTH_REQUIRED` and never falls back to `guest`.
+- **Fail closed:** A missing token raises `AUTH_REQUIRED`. A failed JWT verification raises `INVALID_IDENTITY_TOKEN`. Neither falls back to `guest`.
 
 ## 1. Configure Identity & Redirect URLs in Dashboard
 
@@ -55,7 +55,7 @@ const appactor = createAppActor({
 })
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  // info is CustomerInfo | null (null when cleared on sign-out, account switch, or unrecoverable 401)
+  // info is CustomerInfo | null (null when cleared on sign-out or account switch)
   const isPremium = appactor.hasEntitlement('premium', info)
   console.log({ isPremium })
 })
@@ -86,7 +86,7 @@ async function startCheckout() {
     }
     window.location.assign(url)
   } catch (err) {
-    if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
+    if (isAppActorError(err) && (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_IDENTITY_TOKEN')) {
       // Prompt the user to sign in with a non-anonymous provider.
     }
   }

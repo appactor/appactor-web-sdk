@@ -225,7 +225,7 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
         }) as unknown as typeof fetch,
       })
       await expect(failClient.resumeCheckout('att_down')).rejects.toMatchObject({
-        code: 'NETWORK_ERROR',
+        code: 'SERVER_ERROR',
       })
       expect(failCalls).toBe(5)
       expect(timer.delays).toEqual([1000, 2000, 4000, 8000])

@@ -489,7 +489,7 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     expect(seenAuth.slice(-2)).toEqual([`Bearer ${jwtA1}`, `Bearer ${jwtA2}`])
     expect(seenPaths.every((p) => !p.includes('/guest/'))).toBe(true)
 
-    // 3. Unsigned 401 with unchanged token does NOT retry, clears snapshot, notifies listeners, redacts JWT
+    // 3. An unsigned 401 with an unchanged token cannot invalidate the session.
     fail401Count = 2
     try {
       await client.getCustomerInfo()
@@ -501,8 +501,8 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       expect(appErr.message).not.toContain(jwtA1)
       expect(appErr.message).not.toContain(jwtA2)
     }
-    expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(listenerEvents.at(-1)).toBeNull()
+    expect(client.getCustomerInfoSnapshot()).toEqual(afterRefresh)
+    expect(listenerEvents).toHaveLength(1)
 
     // 4. Token identity change (jwtA2 -> jwtB) clears cached snapshot & notifies listeners before fetching B
     fail401Count = 0
@@ -554,8 +554,8 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' }),
     ).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(calls).toBe(1)
-    expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(events).toEqual([null])
+    expect(client.getCustomerInfoSnapshot()).toEqual(makeCustomerInfo())
+    expect(events).toEqual([])
   })
 
   test('clears cached customerInfo snapshot when getToken() rejects with AUTH_REQUIRED, and preserves snapshot on abort or transient NETWORK_ERROR', async () => {
@@ -1585,7 +1585,7 @@ describe('request-bound Ed25519 response signing verification', () => {
     expect(badSigCalls).toBe(1)
   })
 
-  test('unsigned JSON 429 retries in resumeCheckout, unsigned JSON 503 on POST checkout is retryable NETWORK_ERROR, and partial signature headers fail closed', async () => {
+  test('unsigned JSON 429 retries in resumeCheckout, unsigned JSON 503 on POST checkout is retryable SERVER_ERROR, and partial signature headers fail closed', async () => {
     const kp = makeEd25519KeyPair()
     const restoreLocation = installFakeLocation('https://app.localhost:19418', '/pricing')
     const claimableAttempt = {
@@ -1651,7 +1651,7 @@ describe('request-bound Ed25519 response signing verification', () => {
       })
 
       await expect(post503Client.checkout(SAMPLE_PKG)).rejects.toMatchObject({
-        code: 'NETWORK_ERROR',
+        code: 'SERVER_ERROR',
         retryable: true,
         status: 503,
         requestId: 'req_gw_503_post',

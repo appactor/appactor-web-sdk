@@ -18,7 +18,7 @@ export function formatPackagePrice(
       code: 'VALIDATION_ERROR',
       message: 'formatPackagePrice requires finite amountMicros and a valid currency code.',
       retryable: false,
-      requestId: 'client_format_price',
+      requestId: null,
     })
   }
   let normalizedLocale: string | undefined
@@ -28,7 +28,7 @@ export function formatPackagePrice(
         code: 'VALIDATION_ERROR',
         message: 'formatPackagePrice received an invalid currency code or locale.',
         retryable: false,
-        requestId: 'client_format_price',
+        requestId: null,
       })
     }
     const trimmed = locale.trim()
@@ -58,7 +58,7 @@ export function formatPackagePrice(
         code: 'VALIDATION_ERROR',
         message: 'formatPackagePrice received an invalid currency code or locale.',
         retryable: false,
-        requestId: 'client_format_price',
+        requestId: null,
       })
     }
     throw err

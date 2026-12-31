@@ -179,10 +179,10 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
   const epochAgnosticControllers = new Set<AbortController>()
   const listeners = new Set<CustomerInfoListener>()
 
-  const abortControllers = (set: Set<AbortController>, reason: string) => {
+  const abortControllers = (set: Set<AbortController>) => {
     const controllers = Array.from(set)
     set.clear()
-    const abortError = createAbortedError(reason)
+    const abortError = createAbortedError()
     for (const controller of controllers) {
       controller.abort(abortError)
     }
@@ -266,7 +266,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
 
     assertActive(signal?: AbortSignal): void {
       if (destroyed) {
-        throw createAbortedError('client_destroyed', 'AppActor client has been destroyed.')
+        throw createAbortedError(null, 'AppActor client has been destroyed.')
       }
       if (signal?.aborted) {
         throw createAbortedError()
@@ -365,7 +365,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
 
     advanceEpoch(): number {
       epoch += 1
-      abortControllers(activeControllers, 'client_epoch_changed')
+      abortControllers(activeControllers)
       return epoch
     },
 
@@ -384,8 +384,8 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       epoch += 1
       customerInfo = null
       setCustomerInfoAnchor(null)
-      abortControllers(activeControllers, 'client_destroyed')
-      abortControllers(epochAgnosticControllers, 'client_destroyed')
+      abortControllers(activeControllers)
+      abortControllers(epochAgnosticControllers)
       listeners.clear()
     },
   }

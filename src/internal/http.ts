@@ -2,11 +2,13 @@ import { DEFAULT_TIMEOUT_MS } from '../config.js'
 import { AppActorError, isAppActorError } from '../errors.js'
 import {
   createAbortedError,
+  errorSource,
+  extractRequestId,
   normalizeErrorResponse,
   normalizeThrownError,
 } from './error-utils.js'
 
-const httpErrorStatuses = new WeakMap<AppActorError, number>()
+const authRequiredResponses = new WeakSet<AppActorError>()
 const requestCredentialsSupport = new WeakMap<typeof Request, boolean>()
 
 function supportsRequestCredentials(): boolean {
@@ -29,12 +31,12 @@ function supportsRequestCredentials(): boolean {
   return supported
 }
 
-function createTimeoutError(): AppActorError {
+function createTimeoutError(requestId: string | null): AppActorError {
   return new AppActorError({
     code: 'NETWORK_ERROR',
     message: 'Request timed out.',
     retryable: true,
-    requestId: 'client_timeout',
+    requestId,
   })
 }
 
@@ -62,8 +64,8 @@ export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<
   })
 }
 
-export function getHttpErrorStatus(err: AppActorError): number | undefined {
-  return httpErrorStatuses.get(err)
+export function isAuthRequiredResponse(err: AppActorError): boolean {
+  return authRequiredResponses.has(err)
 }
 
 export interface CombinedAbortSignal {
@@ -107,15 +109,17 @@ export function combineAbortSignals(signals: ReadonlyArray<AbortSignal | undefin
   return { signal: controller.signal, cleanup }
 }
 
-export function extractRequestId(headers?: Headers | null, body?: unknown): string {
-  if (typeof body === 'object' && body !== null && !Array.isArray(body)) {
-    const bodyId = (body as { requestId?: unknown }).requestId
-    if (typeof bodyId === 'string' && bodyId.length > 0) {
-      return bodyId
-    }
+export function isJsonResponse(headers: Headers): boolean {
+  return headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() === 'application/json'
+}
+
+export function parseJsonErrorBody(headers: Headers, bytes: Uint8Array): unknown {
+  if (!isJsonResponse(headers)) return undefined
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  } catch {
+    return undefined
   }
-  const headerId = headers?.get('x-request-id')
-  return headerId && headerId.length > 0 ? headerId : 'unknown'
 }
 
 export function safeParseJson(text: string): { ok: true; value: unknown } | { ok: false } {
@@ -143,7 +147,7 @@ export interface HttpRawResponse {
   bytes: Uint8Array
   headers: Headers
   status: number
-  requestId: string
+  requestId: string | null
   epoch: number
 }
 
@@ -151,7 +155,7 @@ export interface HttpResponse<T> {
   data: T
   headers: Headers
   status: number
-  requestId: string
+  requestId: string | null
   epoch: number
 }
 
@@ -182,7 +186,7 @@ function invokeFetch(
       code: 'NETWORK_ERROR',
       message: 'No fetch implementation is available in this runtime.',
       retryable: true,
-      requestId: 'client_no_fetch',
+      requestId: null,
     })
   }
   return globalThis.fetch(url, init)
@@ -207,7 +211,7 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
     controllerSet.add(requestController)
     let cleanup = () => {}
     let timedOut = false
-    let responseRequestId: string | undefined
+    let responseRequestId: string | null = null
 
     const isStale = () =>
       isDestroyed() ||
@@ -218,7 +222,7 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
     const timeoutId = setTimeout(() => {
       if (!isStale()) {
         timedOut = true
-        timeoutController.abort(createTimeoutError())
+        timeoutController.abort(createTimeoutError(responseRequestId))
       }
     }, timeoutMs)
 
@@ -269,14 +273,13 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
         throw createAbortedError(responseRequestId)
       }
 
-      const headerRequestId = responseRequestId
       if (!response.ok && !options.allowNonOk) {
-        const text = new TextDecoder().decode(bytes)
-        const parsed = text.length > 0 ? safeParseJson(text) : undefined
-        const parsedBody = parsed?.ok ? parsed.value : undefined
-        const requestId = extractRequestId(response.headers, parsedBody)
-        const err = normalizeErrorResponse(response.status, parsedBody, response.headers, requestId)
-        httpErrorStatuses.set(err, response.status)
+        const parsedBody = parseJsonErrorBody(response.headers, bytes)
+        const err = normalizeErrorResponse(response.status, parsedBody, response.headers)
+        // Only an explicit BFF session failure can invalidate the backend cache.
+        if (response.status === 401 && errorSource(parsedBody)?.code === 'AUTH_REQUIRED') {
+          authRequiredResponses.add(err)
+        }
         throw err
       }
 
@@ -284,12 +287,12 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
         bytes,
         headers: response.headers,
         status: response.status,
-        requestId: headerRequestId,
+        requestId: responseRequestId,
         epoch: requestEpoch,
       }
     } catch (err) {
       if (isStale()) {
-        if (responseRequestId !== undefined && responseRequestId !== 'unknown') {
+        if (responseRequestId !== null) {
           throw createAbortedError(responseRequestId)
         }
         if (isAppActorError(err) && err.code === 'ABORTED') {
@@ -298,9 +301,9 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
         throw createAbortedError()
       }
       if (timedOut) {
-        throw createTimeoutError()
+        throw createTimeoutError(responseRequestId)
       }
-      throw normalizeThrownError(err)
+      throw normalizeThrownError(err, responseRequestId)
     } finally {
       clearTimeout(timeoutId)
       controllerSet.delete(requestController)

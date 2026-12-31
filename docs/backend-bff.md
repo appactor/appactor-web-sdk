@@ -18,7 +18,7 @@ Every BFF endpoint must:
   - **Mutating `POST` routes:** verify exact `Origin` match + `X-AppActor-CSRF: 1` + reject `Sec-Fetch-Site: cross-site`.
   - **Read-only `GET` routes:** verify `Sec-Fetch-Site === 'same-origin'` when sent (reject `cross-site`), verify exact `Origin` if present, and require `X-AppActor-CSRF: 1` (or verified `HttpOnly` session cookie).
 - Forward `Idempotency-Key` on checkout creation (and portal creation when supplied), and normalize errors to `{ code, message, retryable, requestId, details? }`.
-- **Mask upstream `401` (invalid `sk_`) as `503`:** If AppActor rejects your server secret key with HTTP `401`, return HTTP `503` (`{ code: 'NETWORK_ERROR', retryable: true, ... }`) instead of `401 AUTH_REQUIRED`, so the SDK does not clear cached user state.
+- **Mask upstream `401` (invalid `sk_`) as `503`:** If AppActor rejects your server secret key with HTTP `401`, return HTTP `503` (`{ code: 'SERVER_ERROR', retryable: true, ... }`) instead of `401 AUTH_REQUIRED`, so the SDK does not clear cached user state.
 
 | Browser Endpoint | Upstream AppActor Call (`Bearer sk_...`) | Required Upstream Fields & Notes |
 | --- | --- | --- |
@@ -136,17 +136,20 @@ function verifyCsrf(req: Request, env: Env, mutating: boolean): Response | null 
   return null
 }
 
-function normalizeUpstreamError(payload: unknown, status: number) {
+function normalizeUpstreamError(payload: unknown, upstream: Response) {
+  const { status } = upstream
   const envelope = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : undefined
   const apiError =
     typeof envelope?.error === 'object' && envelope.error !== null
       ? (envelope.error as Record<string, unknown>)
       : undefined
-  const requestId = typeof envelope?.requestId === 'string' ? envelope.requestId : crypto.randomUUID()
-  const isTransientStatus =
-    status === 408 || status === 429 || status === 502 || status === 503 || status === 504 || status >= 500
-  const fallbackCode =
-    status === 429 ? 'RATE_LIMITED' : isTransientStatus ? 'NETWORK_ERROR' : 'VALIDATION_ERROR'
+  const requestId = upstream.headers.get('x-request-id') ??
+    (typeof envelope?.requestId === 'string' ? envelope.requestId : null)
+  const isTransientStatus = status === 408 || status === 429 || status >= 500
+  const statusCodes: Record<number, string> = {
+    403: 'FORBIDDEN', 404: 'NOT_FOUND', 408: 'NETWORK_ERROR', 409: 'CONFLICT', 429: 'RATE_LIMITED',
+  }
+  const fallbackCode = status >= 500 ? 'SERVER_ERROR' : statusCodes[status] ?? 'VALIDATION_ERROR'
   return {
     code: typeof apiError?.code === 'string' ? apiError.code : fallbackCode,
     message: typeof apiError?.message === 'string' ? apiError.message : `Request failed with status ${status}.`,
@@ -164,20 +167,21 @@ async function forwardUpstream(upstream: Response, extraHeaders?: HeadersInit): 
   if (upstream.status === 401) {
     return json(
       {
-        code: 'NETWORK_ERROR',
+        code: 'SERVER_ERROR',
         message: 'Billing service temporarily unavailable.',
         retryable: true,
-        requestId: upstream.headers.get('x-request-id') ?? crypto.randomUUID(),
+        requestId: upstream.headers.get('x-request-id'),
       },
       503,
       responseHeaders,
     )
   }
-  const payload = await upstream.json().catch(() => null)
+  const mediaType = upstream.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  const payload = mediaType === 'application/json' ? await upstream.json().catch(() => null) : null
   if (upstream.ok && payload && typeof payload === 'object' && 'data' in payload) {
     return json((payload as { data: unknown }).data, upstream.status, responseHeaders)
   }
-  return json(normalizeUpstreamError(payload, upstream.status), upstream.status, responseHeaders)
+  return json(normalizeUpstreamError(payload, upstream), upstream.status, responseHeaders)
 }
 
 async function sha256Hex(value: string): Promise<string> {

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { validateConfig } from '../src/config.js'
 import { AppActorError, isAppActorError } from '../src/errors.js'
 import {
@@ -8,7 +8,7 @@ import {
 import { createAppActor, readUtmParams } from '../src/index.js'
 import { createClientCore } from '../src/internal/core.js'
 import { createHttpTransport } from '../src/internal/http.js'
-import type { CustomerInfo } from '../src/types.js'
+import type { AppActorErrorShape, CustomerInfo } from '../src/types.js'
 
 function makeCustomerInfo(overrides: Partial<CustomerInfo> = {}): CustomerInfo {
   return {
@@ -287,6 +287,34 @@ describe('AbortSignal, epoch cancellation, and destroy()', () => {
 })
 
 describe('error normalization', () => {
+  test('uses null for missing request IDs and preserves real header or payload IDs', async () => {
+    expectTypeOf<AppActorError['requestId']>().toEqualTypeOf<string | null>()
+    expectTypeOf<AppActorErrorShape['requestId']>().toEqualTypeOf<string | null>()
+    expect(normalizeThrownError(new TypeError('Offline')).toJSON().requestId).toBeNull()
+    expect(normalizeErrorResponse(404, undefined)).toMatchObject({ code: 'NOT_FOUND', requestId: null })
+    expect(normalizeErrorResponse(409, { requestId: 'req_body' }).requestId).toBe('req_body')
+    const headers = new Headers({ 'X-Request-Id': 'req_header' })
+    expect(normalizeErrorResponse(500, { requestId: '' }, headers).requestId).toBe('req_header')
+
+    const client = createAppActor({ publicKey: 'pk_sandbox_test', environment: 'sandbox', session: 'backend' })
+    await expect(client.resumeCheckout('')).rejects.toMatchObject({ code: 'VALIDATION_ERROR', requestId: null })
+    client.destroy()
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'ABORTED', requestId: null })
+  })
+
+  test('maps upstream status codes without losing diagnostics', () => {
+    for (const [status, upstreamCode, code] of [
+      [401, 'AUTH_ERROR', 'INVALID_API_KEY'],
+      [409, 'PRODUCT_NOT_CONFIGURED', 'CONFLICT'],
+      [429, 'RATE_LIMIT_EXCEEDED', 'RATE_LIMITED'],
+      [500, 'INTERNAL_ERROR', 'SERVER_ERROR'],
+      [503, 'TEMPORARY_UNAVAILABLE', 'SERVER_ERROR'],
+    ] as const) {
+      const err = normalizeErrorResponse(status, { error: { code: upstreamCode } })
+      expect(err).toMatchObject({ code, status, retryable: status >= 429, details: { upstreamCode } })
+    }
+  })
+
   test('parses raw API public-key error with stringified JSON details and plain validation text', () => {
     const jsonDetailsErr = normalizeErrorResponse(
       409,
@@ -382,7 +410,7 @@ describe('error normalization', () => {
     expect(detailWins429.details).toEqual({ retryAfterSeconds: 12 })
 
     const gatewayErr = normalizeErrorResponse(503, undefined, new Headers({ 'X-Request-Id': 'req_503' }))
-    expect(gatewayErr.code).toBe('NETWORK_ERROR')
+    expect(gatewayErr.code).toBe('SERVER_ERROR')
     expect(gatewayErr.retryable).toBe(true)
     expect(gatewayErr.requestId).toBe('req_503')
 
