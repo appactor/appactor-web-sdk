@@ -257,11 +257,16 @@ export async function resumeCheckoutAttempt(
   const encodedId = encodeURIComponent(id)
   const env = core.config.environment
   const storedMode = core.pendingCheckout.getMode(id)
+  const accountRevision = core.getBackendAccountRevision()
+  let guestCheckout = storedMode === 'guest'
+  const accountChanged = () => core.config.session === 'backend' && !guestCheckout &&
+    core.getBackendAccountRevision() !== accountRevision
 
   let latest!: CheckoutAttempt
   let nextDelayMs: number = CHECKOUT_POLL_DELAYS_MS[0]
   for (let i = 0; i < CHECKOUT_POLL_DELAYS_MS.length; i += 1) {
     await waitForVisibleDelay(core, pollEpoch, nextDelayMs, opts?.signal)
+    if (accountChanged()) throw createAbortedError()
     let data: unknown
     let requestId: string | null
     try {
@@ -269,7 +274,7 @@ export async function resumeCheckoutAttempt(
         const res = await requestBackendJson<unknown>(
           core,
           pollEpoch,
-          storedMode === 'guest' ? null : core.nextCustomerInfoSeq(),
+          guestCheckout ? null : core.nextCustomerInfoSeq(),
           {
             url: `${core.config.basePath}/checkout/${encodedId}`,
             method: 'GET',
@@ -305,6 +310,7 @@ export async function resumeCheckoutAttempt(
       const canRetry =
         i < CHECKOUT_POLL_DELAYS_MS.length - 1 &&
         isAppActorError(err) &&
+        !accountChanged() &&
         err.retryable &&
         err.code !== 'ABORTED' &&
         err.status !== 401 &&
@@ -314,6 +320,7 @@ export async function resumeCheckoutAttempt(
         if (
           isAppActorError(err) &&
           isConfirmedNotFoundError(err) &&
+          !accountChanged() &&
           !isCancelled(core, pollEpoch, opts?.signal) &&
           core.pendingCheckout.get() === id
         ) {
@@ -331,17 +338,19 @@ export async function resumeCheckoutAttempt(
     if (latest.attemptId !== id) {
       throw validationError('Checkout attempt ID in response does not match requested attemptId.', requestId)
     }
+    if (latest.mode !== undefined) guestCheckout = latest.mode === 'guest'
+    if (core.config.session === 'backend' && !guestCheckout) {
+      core.assertBackendAccount(accountRevision, data, requestId)
+    }
     if (latest.status !== 'pending_payment') {
       if (latest.status !== 'claimable' || !latest.redemptionEligible) {
         core.pendingCheckout.clear(id)
       }
-      const isGuestCheckout =
-        latest.mode === 'guest' || (latest.mode === undefined && storedMode === 'guest')
       let customerInfo: CustomerInfo | undefined
       if (
         latest.status === 'claimed' &&
         (core.config.session === 'direct' ||
-          (core.config.session === 'backend' && !isGuestCheckout)) &&
+          (core.config.session === 'backend' && !guestCheckout)) &&
         !isCancelled(core, pollEpoch, opts?.signal)
       ) {
         const refreshTimeoutMs = Math.min(core.config.timeoutMs, 5_000)
@@ -351,15 +360,15 @@ export async function resumeCheckoutAttempt(
           refreshController.abort(createAbortedError(null, 'Customer info refresh timed out.'))
         }, refreshTimeoutMs)
         try {
-          customerInfo = await fetchCustomerInfo(core, { signal: combined.signal }).catch(() => undefined)
+          customerInfo = await fetchCustomerInfo(core, { signal: combined.signal }, pollEpoch).catch(() => undefined)
         } finally {
           clearTimeout(timerId)
           combined.cleanup()
         }
       }
-      if (!isCancelled(core, pollEpoch, opts?.signal)) {
-        core.checkoutEvents.status(latest, customerInfo)
-      }
+      // Preserve the confirmed status, but never attach another account's snapshot.
+      if (isCancelled(core, pollEpoch, opts?.signal) || accountChanged()) return latest
+      core.checkoutEvents.status(latest, customerInfo)
       return customerInfo ? { ...latest, customerInfo } : latest
     }
     core.checkoutEvents.status(latest)

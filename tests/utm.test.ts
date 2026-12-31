@@ -65,6 +65,15 @@ test('strips C0, DEL and C1 controls before trimming, choosing duplicates and ca
   expect(readUtmParams('?utm_term=%00' + 'a'.repeat(200))).toEqual({ term: 'a'.repeat(200) })
 })
 
+test('relative paths preserve the first UTM without treating nested query values as paths', () => {
+  for (const prefix of ['./pricing', '../shop/pricing', './plans/tier=2', 'pricing', 'plans/yearly', '/pricing']) {
+    expect(readUtmParams(prefix + '?utm_source=meta&utm_medium=cpc#footer'))
+      .toEqual({ source: 'meta', medium: 'cpc' })
+  }
+  expect(readUtmParams('next=./pricing?utm_source=inner&utm_medium=cpc')).toEqual({ medium: 'cpc' })
+  expect(readUtmParams('utm_source=mail?utm_source=inner')).toEqual({ source: 'mail?utm_source=inner' })
+})
+
 test('default utm reads window.location.search on checkout without writing UTM to browser storage', async () => {
   const { win, sessionData, localData, localAccesses } = browser('?utm_source=meta&utm_campaign=c1&email=private')
   const { client, bodies } = backend()

@@ -26,6 +26,7 @@ import {
 
 type SessionResponse = Pick<HttpResponse<unknown>, 'data' | 'requestId' | 'epoch'> & {
   mode?: 'account' | 'guest'
+  accountRevision?: number
 }
 
 async function requestCheckout(
@@ -64,6 +65,7 @@ async function requestCheckout(
       if (mode !== undefined && mode !== 'account' && mode !== 'guest') {
         throw validationError("mode must be 'account' or 'guest'.")
       }
+      const accountRevision = mode === 'guest' ? undefined : core.getBackendAccountRevision()
       const response = await requestBackendJson(
         core,
         requestEpoch,
@@ -77,7 +79,7 @@ async function requestCheckout(
         },
         embedded ? opts.signal : undefined,
       )
-      return { ...response, mode: mode ?? 'account' }
+      return { ...response, mode: mode ?? 'account', accountRevision }
     }
     if (opts.mode !== undefined) {
       throw validationError("mode is only supported in session: 'backend'.")
@@ -107,6 +109,7 @@ function readSession(core: ClientCore, res: SessionResponse, signal?: AbortSigna
   if (data.reused !== undefined && typeof data.reused !== 'boolean') {
     throw validationError('Invalid reused flag in checkout response.', requestId)
   }
+  if (res.accountRevision !== undefined) core.assertBackendAccount(res.accountRevision, data, requestId)
   const { attemptId, reused = false } = data
   const sessionId = data.checkoutSessionId ?? data.sessionId
   function record() {

@@ -13,8 +13,11 @@ function extractQueryString(rawSearch: string): string | undefined {
     const query = withoutHash.slice(1)
     return query.length > 0 ? query : undefined
   }
-  if (withoutHash.startsWith('/') || SCHEME_PREFIX_RE.test(withoutHash)) {
-    const queryIndex = withoutHash.indexOf('?')
+  const queryIndex = withoutHash.indexOf('?')
+  // A '?' inside a bare query value (next=pricing?...) is not a path separator.
+  const relativePath = withoutHash.startsWith('./') || withoutHash.startsWith('../') ||
+    (queryIndex > 0 && !/[=&]/.test(withoutHash.slice(0, queryIndex)))
+  if (relativePath || withoutHash.startsWith('/') || SCHEME_PREFIX_RE.test(withoutHash)) {
     if (queryIndex === -1) {
       return undefined
     }

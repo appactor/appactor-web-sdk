@@ -31,7 +31,11 @@ Every BFF endpoint must:
 
 ## Embedded Checkout contract
 
-Both checkout methods use the same authenticated BFF route. Keep the identity choice (`mode`) separate from the presentation choice (`uiMode`). The upstream schema rejects `mode`.
+Both checkout methods use the same authenticated BFF route. Keep the identity choice (`mode`) separate from the presentation choice (`uiMode`). The upstream schema rejects `mode`. Treat an omitted `mode` as `account` even when a guest cookie exists. Only an explicit `mode: 'guest'` selects that cookie.
+
+For account checkout, status, entitlements and portal responses, include the authenticated session's `appUserId` in the unwrapped JSON. Use the same stable, non-sensitive identifier on each route. The SDK uses this field to detect a switch even before its first entitlement snapshot. Never take this identifier from the browser. Guest responses omit it. When your app signs out or switches users, dispose of the old client with `destroy()` and create a new one. The SDK cannot observe cookie changes until the BFF reports them.
+
+Preserve explicit upstream `NOT_FOUND` or `RESOURCE_NOT_FOUND` errors. An HTML or codeless 404 from a proxy must not clear the pending checkout. The example returns a retryable 502 for these ambiguous responses.
 
 - **Hosted** — `checkout()` omits `uiMode`. Supply your server's `successUrl` and `cancelUrl` and return `{ attemptId, url, reused }`.
 - **Embedded** — `mountCheckout()` adds `uiMode: 'embedded'`, an absolute `returnUrl` and `redirectOnCompletion: 'if_required' | 'always'` (default `'if_required'`). Validate the exact return URL against your server configuration and forward these three fields. Omit both `successUrl` and `cancelUrl`. AppActor maps `returnUrl` to Stripe's `return_url`.
@@ -231,7 +235,7 @@ function normalizeUpstreamError(payload: unknown, upstream: Response) {
     (typeof envelope?.requestId === 'string' ? envelope.requestId : null)
   const isTransientStatus = status === 408 || status === 429 || status >= 500
   const statusCodes: Record<number, string> = {
-    403: 'FORBIDDEN', 404: 'NOT_FOUND', 408: 'NETWORK_ERROR', 409: 'CONFLICT', 429: 'RATE_LIMITED',
+    403: 'FORBIDDEN', 408: 'NETWORK_ERROR', 409: 'CONFLICT', 429: 'RATE_LIMITED',
   }
   const fallbackCode = status >= 500 ? 'SERVER_ERROR' : statusCodes[status] ?? 'VALIDATION_ERROR'
   return {
@@ -243,7 +247,11 @@ function normalizeUpstreamError(payload: unknown, upstream: Response) {
   }
 }
 
-async function forwardUpstream(upstream: Response, extraHeaders?: HeadersInit): Promise<Response> {
+async function forwardUpstream(
+  upstream: Response,
+  appUserId?: string,
+  extraHeaders?: HeadersInit,
+): Promise<Response> {
   const responseHeaders = new Headers(extraHeaders)
   const retryAfter = upstream.headers.get('retry-after')
   if (retryAfter !== null) responseHeaders.set('Retry-After', retryAfter)
@@ -263,9 +271,15 @@ async function forwardUpstream(upstream: Response, extraHeaders?: HeadersInit): 
     )
   }
   if (upstream.ok && payload && typeof payload === 'object' && 'data' in payload) {
-    return json((payload as { data: unknown }).data, upstream.status, responseHeaders)
+    const data = payload.data
+    const result = appUserId && data && typeof data === 'object' ? { ...data, appUserId } : data
+    return json(result, upstream.status, responseHeaders)
   }
-  return json(normalizeUpstreamError(payload, upstream), upstream.status, responseHeaders)
+  const error = normalizeUpstreamError(payload, upstream)
+  if (upstream.status === 404 && error.code !== 'NOT_FOUND' && error.code !== 'RESOURCE_NOT_FOUND') {
+    return errorResponse('SERVER_ERROR', 'Unconfirmed upstream 404.', 502, true, error.requestId)
+  }
+  return json(error, upstream.status, responseHeaders)
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -297,7 +311,7 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
 
   const idempotencyKey = req.headers.get('idempotency-key') ?? crypto.randomUUID()
   const {
-    mode, offeringKey, packageKey, revision, customerEmail, locale, utm,
+    mode = 'account', offeringKey, packageKey, revision, customerEmail, locale, utm,
     uiMode = 'hosted', returnUrl, redirectOnCompletion, successUrl, cancelUrl,
   } = (await req.json()) as {
     offeringKey: string
@@ -314,7 +328,7 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
     utm?: { source?: string; medium?: string; campaign?: string; content?: string; term?: string }
   }
 
-  if (mode !== undefined && mode !== 'account' && mode !== 'guest') {
+  if (mode !== 'account' && mode !== 'guest') {
     return errorResponse('VALIDATION_ERROR', "mode must be 'account' or 'guest'.", 400)
   }
 
@@ -336,7 +350,7 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
   if (mode === 'account') {
     if (!session?.appUserId) return errorResponse('AUTH_REQUIRED', 'Sign in required.', 401)
     identity = { appUserId: session.appUserId }
-  } else if (mode === 'guest') {
+  } else {
     if (session?.guestSessionHash) {
       identity = { guestSessionHash: session.guestSessionHash }
     } else {
@@ -344,12 +358,6 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
       identity = { guestSessionHash: minted.guestSessionHash }
       setCookie = minted.setCookie
     }
-  } else if (session?.appUserId) {
-    identity = { appUserId: session.appUserId }
-  } else if (session?.guestSessionHash) {
-    identity = { guestSessionHash: session.guestSessionHash }
-  } else {
-    return errorResponse('AUTH_REQUIRED', 'Session required.', 401)
   }
 
   const upstream = await fetch(`${env.APPACTOR_API_BASE_URL}/v1/web/checkout/sessions`, {
@@ -370,7 +378,11 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
       ...identity,
     }),
   })
-  return forwardUpstream(upstream, setCookie ? { 'Set-Cookie': setCookie } : undefined)
+  return forwardUpstream(
+    upstream,
+    'appUserId' in identity ? identity.appUserId : undefined,
+    setCookie ? { 'Set-Cookie': setCookie } : undefined,
+  )
 }
 
 // 2. GET /api/billing/checkout/:attemptId
@@ -394,19 +406,20 @@ export async function handleCheckoutStatus(
     return errorResponse('AUTH_REQUIRED', 'Session required.', 401)
   }
 
-  const fetchStatus = (identity: Record<string, string>) => {
+  const fetchStatus = async (identity: Record<string, string>) => {
     const params = new URLSearchParams({ ...baseParams, ...identity })
-    return fetch(
+    const response = await fetch(
       `${env.APPACTOR_API_BASE_URL}/v1/web/checkout/sessions/${encodeURIComponent(attemptId)}?${params.toString()}`,
       { headers: { Authorization: `Bearer ${env.APPACTOR_SECRET_KEY}` } },
     )
+    return forwardUpstream(response, identity.appUserId)
   }
 
   let upstream = await fetchStatus(identityParams[0])
   if (upstream.status === 404 && identityParams.length > 1) {
     upstream = await fetchStatus(identityParams[1])
   }
-  return forwardUpstream(upstream)
+  return upstream
 }
 
 // 3. GET /api/billing/entitlements
@@ -423,7 +436,7 @@ export async function handleEntitlements(req: Request, env: Env, session: BffSes
     `${env.APPACTOR_API_BASE_URL}/v1/web/users/${encodeURIComponent(session.appUserId)}/entitlements?${params.toString()}`,
     { headers: { Authorization: `Bearer ${env.APPACTOR_SECRET_KEY}` } },
   )
-  return forwardUpstream(upstream)
+  return forwardUpstream(upstream, session.appUserId)
 }
 
 // 4. POST /api/billing/portal
@@ -448,7 +461,7 @@ export async function handleBillingPortal(req: Request, env: Env, session: BffSe
       ...(locale !== undefined ? { locale } : {}),
     }),
   })
-  return forwardUpstream(upstream)
+  return forwardUpstream(upstream, session.appUserId)
 }
 
 // 5. POST /api/billing/checkout/:attemptId/redemption-link

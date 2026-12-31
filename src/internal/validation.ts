@@ -3,11 +3,12 @@ import type { AppActorEnvironment, WebUtmParams } from '../types.js'
 import type { ClientCore } from './core.js'
 import { bytesToHex } from './crypto.js'
 import { isPlainObject } from './shared.js'
+import { MAX_UTM_VALUE_LENGTH, UTM_KEYS } from './utm-parse.js'
 
-const MAX_UTM_VALUE_LENGTH = 200
 const MAX_EMAIL_LENGTH = 254
 const MAX_REDIRECT_URL_LENGTH = 2048
-const VALID_UTM_KEYS = new Set<string>(['source', 'medium', 'campaign', 'content', 'term'])
+const VALID_UTM_KEYS = new Set<string>(UTM_KEYS)
+const UTM_KEY_LIST = `${UTM_KEYS.slice(0, -1).join(', ')}, and ${UTM_KEYS.at(-1)}`
 const EMAIL_RE =
   /^(?!\.)(?!.*\.\.)([A-Z0-9_'+\-.]*)[A-Z0-9_+-]@([A-Z0-9][A-Z0-9-]*\.)+(?:[A-Z]{2,}|xn--[A-Z0-9-]{1,58}[A-Z0-9])$/i
 const INVALID_ATTEMPT_ID_RE = /[/\\?%#\s\x00-\x1f\x7f]/
@@ -236,13 +237,13 @@ export function normalizeUtmParams(raw: unknown): WebUtmParams | undefined {
     return undefined
   }
   if (!isPlainObject(raw)) {
-    throw validationError('utm must be an object containing optional source, medium, campaign, content, and term strings.')
+    throw validationError(`utm must be an object containing optional ${UTM_KEY_LIST} strings.`)
   }
   const out: Partial<Record<keyof WebUtmParams, string>> = {}
   let found = false
   for (const [key, value] of Object.entries(raw)) {
     if (!VALID_UTM_KEYS.has(key)) {
-      throw validationError('utm only supports source, medium, campaign, content, and term.')
+      throw validationError(`utm only supports ${UTM_KEY_LIST}.`)
     }
     if (value === undefined) {
       continue

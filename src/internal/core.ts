@@ -4,7 +4,7 @@ import { createBillingRuntime, type BillingRuntime } from './billing.js'
 import { createCheckoutEvents } from './checkout-events.js'
 import { createHttpTransport, type HttpTransport } from './http.js'
 import { createPendingCheckout } from './session-storage.js'
-import { assertStillActive, createAbortedError, monotonicMs } from './shared.js'
+import { assertStillActive, createAbortedError, isPlainObject, monotonicMs } from './shared.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_PLAUSIBLE_TIMESTAMP,
@@ -73,6 +73,8 @@ export interface ClientCore {
   readonly pendingCheckout: ReturnType<typeof createPendingCheckout>
   readonly checkoutEvents: ReturnType<typeof createCheckoutEvents>
   getEpoch(): number
+  getBackendAccountRevision(): number
+  assertBackendAccount(revision: number, data: unknown, requestId: string | null): void
   isDestroyed(): boolean
   isClockCalibrated(): boolean
   getCalibratedNowSeconds(): number
@@ -101,6 +103,9 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
   let customerInfo: CustomerInfo | null = config.initialCustomerInfo
     ? createCustomerInfoSnapshot(config.initialCustomerInfo)
     : null
+  // Backend cookies can change independently of the guest session and catalog.
+  let backendAccountRevision = 0
+  let backendAccountId = config.session === 'backend' ? customerInfo?.appUserId : undefined
   const activeControllers = new Set<AbortController>()
   const accountCheckoutControllers = new Set<AbortController>()
   const epochAgnosticControllers = new Set<AbortController>()
@@ -116,7 +121,21 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     }
   }
 
+  function notifyCustomerInfo(snapshot: CustomerInfo | null, requestEpoch: number, seq: number) {
+    for (const listener of Array.from(listeners)) {
+      if (destroyed || requestEpoch !== epoch || seq !== latestCommittedInfoSeq) break
+      if (!listeners.has(listener)) continue
+      try {
+        listener(snapshot)
+      } catch {
+        // Isolate subscriber errors so remaining listeners and callers proceed.
+      }
+    }
+  }
+
   const resetAccountCheckouts = (failingCheckout?: AbortSignal) => {
+    backendAccountRevision += 1
+    backendAccountId = undefined
     core.pendingCheckout.clearAccount()
     // Let the failing setup reject ready with its own server error and clean itself up.
     abortControllers(accountCheckoutControllers, failingCheckout)
@@ -134,12 +153,26 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
   const core: ClientCore = {
     config,
     http,
-    billing: undefined as unknown as BillingRuntime,
+    get billing() { return billing },
     pendingCheckout: createPendingCheckout(config),
     checkoutEvents: createCheckoutEvents(config),
 
     getEpoch(): number {
       return epoch
+    },
+
+    getBackendAccountRevision() {
+      return backendAccountRevision
+    },
+
+    assertBackendAccount(revision, data, requestId) {
+      // The BFF may supply the authenticated owner before the first customer snapshot.
+      const owner = isPlainObject(data) && typeof data.appUserId === 'string' ? data.appUserId : undefined
+      if (revision !== backendAccountRevision ||
+          (owner !== undefined && backendAccountId !== undefined && owner !== backendAccountId)) {
+        throw createAbortedError(requestId)
+      }
+      backendAccountId ??= owner
     },
 
     isDestroyed(): boolean {
@@ -224,11 +257,14 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return true
       }
       latestCommittedInfoSeq = seq
-      const switchedAccount = customerInfo !== null && customerInfo.appUserId !== next.appUserId
+      const switchedAccount = backendAccountId !== undefined
+        ? backendAccountId !== next.appUserId
+        : customerInfo !== null && customerInfo.appUserId !== next.appUserId
       if (switchedAccount) {
         if (config.session === 'backend') resetAccountCheckouts()
         else core.pendingCheckout.clear()
       }
+      if (config.session === 'backend') backendAccountId = next.appUserId
       const changed = customerInfo === null || switchedAccount || !isCustomerInfoEqual(customerInfo, next)
       if (!changed && customerInfo?.fetchedAt === next.fetchedAt) {
         return true
@@ -238,19 +274,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       if (!changed) {
         return true
       }
-      for (const listener of Array.from(listeners)) {
-        if (destroyed || requestEpoch !== epoch || seq !== latestCommittedInfoSeq) {
-          break
-        }
-        if (!listeners.has(listener)) {
-          continue
-        }
-        try {
-          listener(snapshot)
-        } catch {
-          // Isolate subscriber errors so remaining listeners and callers proceed.
-        }
-      }
+      notifyCustomerInfo(snapshot, requestEpoch, seq)
       return true
     },
 
@@ -262,21 +286,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       const hadSnapshot = customerInfo !== null
       if (config.session === 'backend') resetAccountCheckouts(failingCheckout)
       customerInfo = null
-      if (notify && hadSnapshot) {
-        for (const listener of Array.from(listeners)) {
-          if (destroyed || requestEpoch !== epoch || seq !== latestCommittedInfoSeq) {
-            break
-          }
-          if (!listeners.has(listener)) {
-            continue
-          }
-          try {
-            listener(null)
-          } catch {
-            // Isolate subscriber errors so remaining listeners and callers proceed.
-          }
-        }
-      }
+      if (notify && hadSnapshot) notifyCustomerInfo(null, requestEpoch, seq)
       return true
     },
 
@@ -319,6 +329,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return
       }
       destroyed = true
+      backendAccountId = undefined
       core.checkoutEvents.destroy()
       core.pendingCheckout.destroy()
       epoch += 1
@@ -330,6 +341,6 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     },
   }
 
-  ;(core as { billing: BillingRuntime }).billing = createBillingRuntime(core)
+  const billing = createBillingRuntime(core)
   return core
 }

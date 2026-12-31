@@ -98,8 +98,9 @@ export function parseCustomerInfo(
 export async function fetchCustomerInfo(
   core: ClientCore,
   opts?: RequestOptions,
+  expectedEpoch?: number,
 ): Promise<CustomerInfo> {
-  core.assertActive(opts?.signal)
+  core.assertActive(opts?.signal, expectedEpoch)
   assertSessionAllowed(core, 'getCustomerInfo()', ['backend', 'direct'])
 
   let data: unknown
@@ -127,6 +128,7 @@ export async function fetchCustomerInfo(
       path: `/v1/billing/me/entitlements?environment=${encodeURIComponent(core.config.environment)}`,
       method: 'GET',
       signal: opts?.signal,
+      expectedEpoch,
       onAttemptStart(epoch) {
         attemptEpoch = epoch
         attemptSeq = core.nextCustomerInfoSeq()
@@ -172,6 +174,7 @@ export async function requestCustomerPortal(
 
   let res
   if (core.config.session === 'backend') {
+    const accountRevision = core.getBackendAccountRevision()
     const requestSeq = core.nextCustomerInfoSeq()
     res = await requestBackendJson<unknown>(core, requestEpoch, requestSeq, {
       url: `${core.config.basePath}/portal`,
@@ -183,6 +186,7 @@ export async function requestCustomerPortal(
       signal: rawOpts?.signal,
     })
     assertStillActive(core, requestEpoch, rawOpts?.signal, res.requestId)
+    core.assertBackendAccount(accountRevision, res.data, res.requestId)
   } else {
     const returnUrl = resolveRedirectUrl(rawOpts?.returnUrl, 'returnUrl', core.config.environment)
     res = await core.billing.request({

@@ -1,7 +1,7 @@
 import type { WebUtmParams } from '../types.js'
 
-const MAX_UTM_VALUE_LENGTH = 200
-const UTM_KEYS = ['source', 'medium', 'campaign', 'content', 'term'] as const
+export const MAX_UTM_VALUE_LENGTH = 200
+export const UTM_KEYS = ['source', 'medium', 'campaign', 'content', 'term'] as const
 
 function truncateUtf16Safe(value: string, maxLength: number): string {
   if (value.length <= maxLength) return value
@@ -9,7 +9,7 @@ function truncateUtf16Safe(value: string, maxLength: number): string {
   return value.slice(0, last >= 0xd800 && last <= 0xdbff ? maxLength - 1 : maxLength)
 }
 
-/** Apply the same allowlist and value limits to URLs and untrusted storage. */
+/** Normalize URL values, keeping the first usable occurrence of each key. */
 export function collectUtmParams(values: (key: keyof WebUtmParams) => unknown[]): WebUtmParams | undefined {
   const out: Partial<Record<keyof WebUtmParams, string>> = {}
   let found = false

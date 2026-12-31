@@ -1789,6 +1789,36 @@ describe('request-bound Ed25519 response signing verification', () => {
     expect(verified.accessStatus).toBe('active')
   })
 
+  test('claimed direct checkout stays bound to the original identity during refresh', async () => {
+    const kp = makeEd25519KeyPair()
+    let user = 'A'
+    let reads = 0
+    const client = createInternalAppActor({
+      publicKey: PK, environment: 'sandbox', session: 'direct', apiBaseUrl: API_BASE,
+      signingPublicKey: kp.publicKeyBase64,
+      getToken: () => makeJwt({ sub: user }),
+      async fetch(input, init) {
+        if (input.includes('/entitlements')) {
+          reads++
+          return signedJsonResponse(kp, input, init, { data: makeCustomerInfo({ appUserId: user }) })
+        }
+        user = 'B'
+        return signedJsonResponse(kp, input, init, { data: {
+          attemptId: 'att_a', environment: 'sandbox', offeringKey: 'web', packageKey: 'yearly',
+          status: 'claimed', redemptionEligible: false, retryAfterMs: 0,
+        } })
+      },
+    })
+    const events: CheckoutEvent[] = []
+    client.onCheckoutEvent(event => events.push(event))
+    const result = await client.resumeCheckout('att_a')
+    expect(result.status).toBe('claimed')
+    expect(result).not.toHaveProperty('customerInfo')
+    expect(events).toEqual([])
+    expect(reads).toBe(0)
+    expect((await client.getCustomerInfo()).appUserId).toBe('B')
+  })
+
   test('claimed auto-refresh completes within bounded timeout when second getToken() hangs', async () => {
     const kp = makeEd25519KeyPair()
     let getTokenCalls = 0

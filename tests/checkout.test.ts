@@ -687,6 +687,123 @@ describe('backend pending checkout ownership', () => {
     })
   }
 
+  for (const change of ['switch', 'logout'] as const) {
+    test(`backend ${change} discards delayed account checkout and portal URLs but preserves guest checkout`, async () => {
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const client = createAppActor({
+        ...config,
+        initialCustomerInfo: makeCustomerInfo({ appUserId: 'A' }),
+        async fetch(url, init) {
+          if (url.endsWith('/entitlements')) {
+            return change === 'switch'
+              ? jsonResponse(makeCustomerInfo({ appUserId: 'B' }))
+              : jsonResponse({ code: 'AUTH_REQUIRED' }, 401)
+          }
+          await gate
+          if (url.endsWith('/portal')) return jsonResponse({ url: 'https://example.org/portal/A' })
+          const { mode } = JSON.parse(String(init?.body))
+          return jsonResponse({ ...checkout, attemptId: mode === 'guest' ? 'guest_id' : 'old_account' })
+        },
+      })
+      const events: string[] = []
+      client.onCheckoutEvent(event => events.push(event.attemptId))
+      const account = client.checkout(SAMPLE_PKG)
+      const portal = client.createPortalSession()
+      const guest = client.checkout(SAMPLE_PKG, { mode: 'guest' })
+      if (change === 'switch') await client.getCustomerInfo()
+      else await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+      release()
+      const results = await Promise.allSettled([account, portal, guest])
+      expect(results.slice(0, 2)).toEqual([0, 1].map(() => ({
+        status: 'rejected', reason: expect.objectContaining({ code: 'ABORTED' }),
+      })))
+      expect(results[2].status).toBe('fulfilled')
+      expect(events).toEqual(['guest_id'])
+      expect(client.getPendingCheckoutAttemptId()).toBe('guest_id')
+    })
+  }
+
+  test('BFF owner rejects a stale URL even when the first snapshot arrives while checkout is in flight', async () => {
+    const client = createAppActor({
+      ...config,
+      async fetch(url) {
+        if (url.endsWith('/entitlements')) return jsonResponse(makeCustomerInfo({ appUserId: 'B' }))
+        await client.getCustomerInfo()
+        return jsonResponse({ ...checkout, appUserId: 'A' })
+      },
+    })
+    await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(client.getPendingCheckoutAttemptId()).toBeNull()
+    expect(client.getCustomerInfoSnapshot()?.appUserId).toBe('B')
+  })
+
+  test('a guest status request survives an account switch during polling', async () => {
+    const client = createAppActor({
+      ...config, initialCustomerInfo: makeCustomerInfo({ appUserId: 'A' }),
+      async fetch(url, init) {
+        if (url.endsWith('/entitlements')) return jsonResponse(makeCustomerInfo({ appUserId: 'B' }))
+        if (init?.method === 'POST') return jsonResponse(checkout)
+        await client.getCustomerInfo()
+        return jsonResponse(attempt)
+      },
+    })
+    await client.checkout(SAMPLE_PKG, { mode: 'guest' })
+    expect((await client.resumeCheckout()).status).toBe('claimable')
+    expect(client.getPendingCheckoutAttemptId()).toBe(attempt.attemptId)
+  })
+
+  test('account refresh for the same user does not invalidate checkout or portal', async () => {
+    const info = makeCustomerInfo({ appUserId: 'A' })
+    const client = createAppActor({
+      ...config, initialCustomerInfo: info,
+      async fetch(url) {
+        if (url.endsWith('/entitlements')) return jsonResponse(info)
+        await client.getCustomerInfo()
+        return jsonResponse({ ...checkout, appUserId: 'A' })
+      },
+    })
+    expect((await client.checkout(SAMPLE_PKG)).url).toBe(checkout.url)
+    expect((await client.createPortalSession()).url).toBe(checkout.url)
+  })
+
+  for (const seeded of [true, false]) {
+    test(`claimed backend attempt never includes a different customer's snapshot (seeded: ${seeded})`, async () => {
+      const client = createAppActor({
+        ...config, initialCustomerInfo: seeded ? makeCustomerInfo({ appUserId: 'A' }) : null,
+        async fetch(url) {
+          if (url.endsWith('/entitlements')) return jsonResponse(makeCustomerInfo({ appUserId: 'B' }))
+          return jsonResponse({ ...makeAttempt('claimed'), ...(!seeded && { appUserId: 'A' }) })
+        },
+      })
+      const events: CheckoutEvent[] = []
+      client.onCheckoutEvent(event => events.push(event))
+      const result = await client.resumeCheckout(attempt.attemptId)
+      expect(result.status).toBe('claimed')
+      expect(result).not.toHaveProperty('customerInfo')
+      expect(result).not.toHaveProperty('appUserId')
+      expect(events).toEqual([])
+      expect(client.getCustomerInfoSnapshot()?.appUserId).toBe('B')
+    })
+  }
+
+  test('a late backend account status cannot trigger an entitlement refresh after a switch', async () => {
+    let reads = 0
+    const client = createAppActor({
+      ...config, initialCustomerInfo: makeCustomerInfo({ appUserId: 'A' }),
+      async fetch(url) {
+        if (url.endsWith('/entitlements')) {
+          reads++
+          return jsonResponse(makeCustomerInfo({ appUserId: 'B' }))
+        }
+        await client.getCustomerInfo()
+        return jsonResponse(makeAttempt('claimed', { mode: 'account' }))
+      },
+    })
+    await expect(client.resumeCheckout(attempt.attemptId)).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(reads).toBe(1)
+  })
+
   test('only a change of account clears the pending ID on a successful refresh', async () => {
     let appUserId = 'user_A'
     const client = createAppActor({
