@@ -17,7 +17,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 - **JWKS URI:** Must be a valid HTTPS URL serving your provider's public signing keys.
 - **Audiences (`aud`):** Register 1–20 exact audience values expected in your provider JWTs.
 - **Multi-tenant:** Enable the optional multi-tenant flag when your provider issues tokens across tenants under the configured issuer.
-- **Fail closed:** Missing or rejected tokens throw `AUTH_REQUIRED` and never fall back to `guest`. Route unauthenticated buyers to [`session: 'guest'`](./guest.md).
+- **Fail closed:** A missing token raises `AUTH_REQUIRED`. A failed JWT verification raises `INVALID_IDENTITY_TOKEN`. Neither falls back to `guest`. Route unauthenticated buyers to [`session: 'guest'`](./guest.md).
 
 ## Provider Configuration Examples
 
@@ -74,7 +74,7 @@ async function startCheckout() {
     }
     window.location.assign(url)
   } catch (err) {
-    if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
+    if (isAppActorError(err) && (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_IDENTITY_TOKEN')) {
       // Redirect the user to your OIDC sign-in flow.
     }
   }

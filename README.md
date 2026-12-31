@@ -115,7 +115,7 @@ try {
     console.log(portalUrl)
   }
 } catch (err) {
-  if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
+  if (isAppActorError(err) && (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_IDENTITY_TOKEN')) {
     // Prompt the user to sign in.
   }
 }
@@ -221,14 +221,14 @@ async function recoverByEmail(email: string) {
 - `createAppActor(config)` — creates a session-typed client (`BackendAppActorClient`, `DirectAppActorClient`, or `GuestAppActorClient`).
 - `formatPackagePrice(pkg, locale?)` — formats `amountMicros` and `currency` using `Intl.NumberFormat`.
 - `readUtmParams(search?)` — pure opt-in helper reading `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, and `utm_term` (trimmed, empty omitted, capped at 200 chars; returns `undefined` if none match).
-- `AppActorError`, `isAppActorError(err)` — normalized error class and cross-realm type guard.
+- `AppActorError`, `isAppActorError(err)` — normalized error class and cross-realm type guard. `requestId` is the server request ID or `null` when absent. HTTP 5xx errors default to `SERVER_ERROR`. Connection failures and timeouts use `NETWORK_ERROR`.
 - `WebPackage` fields — includes `productType` (`'subscription' | 'non_consumable'`), `trialPeriodDays` (`number | null`), and `allowPromotionCodes` (`boolean`), defaulting safely for older cached catalogs.
 - `getOfferings(opts?)` — fetches and verifies the signed web catalog (`forceRefresh` only bypasses the one-shot `initialOfferings` seed; there is no client-side catalog cache).
 - `checkout(pkg, opts?)` — creates a Stripe Checkout session with session-discriminated options (`BackendCheckoutOptions`, `DirectCheckoutOptions`, `GuestCheckoutOptions`; supports optional `customerEmail`, `locale`, `idempotencyKey`, and `utm`).
 - `resumeCheckout(attemptId, opts?)` — polls checkout status with visibility-aware backoff (`retryAfterMs` is a hint for caller-driven follow-up polling; `portalUrl` is returned on guest status reads when configured).
 - `createRedemptionLink(attemptId, opts?)` — generates a guest purchase redemption link (`BackendRedemptionLinkOptions` / `GuestRedemptionLinkOptions`; call only on explicit user action).
 - `requestRedemptionEmail(email, opts?)` — requests a guest activation email without requiring or minting a guest session (`guest` mode only; returns `{ accepted: true }` or throws `GUEST_RECOVERY_DISABLED`).
-- `getCustomerInfo(opts?)` — fetches entitlements (`backend` and `direct` modes); clears cached state and notifies listeners with `null` on `401 AUTH_REQUIRED`, while preserving state on transient errors.
+- `getCustomerInfo(opts?)` — fetches entitlements. In `backend` mode an explicit `401 AUTH_REQUIRED` clears the snapshot. In `direct` mode a 401 with `INVALID_IDENTITY_TOKEN` or `AUTH_REQUIRED` can trigger one forced token refresh. An unsigned 401 cannot clear the snapshot, and `INVALID_API_KEY` never triggers a token refresh.
 - `getCustomerInfoSnapshot()` — returns a cloned cached `CustomerInfo` snapshot or `null` (`backend` and `direct` modes).
 - `onCustomerInfoChanged(listener)` — subscribes to `(info: CustomerInfo | null) => void` (`backend` and `direct` modes).
 - `hasEntitlement(key, info?)` — checks whether an entitlement is active (`backend` and `direct` modes).

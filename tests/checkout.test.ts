@@ -434,6 +434,24 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect(emitted).toEqual([newerInfo])
   })
 
+  test('backend ignores a text/plain 401 body claiming an expired session', async () => {
+    const initial = makeCustomerInfo()
+    const client = createAppActor({
+      publicKey: 'pk_sandbox_123',
+      environment: 'sandbox',
+      session: 'backend',
+      initialCustomerInfo: initial,
+      fetch: async () => new Response(
+        JSON.stringify({ code: 'AUTH_REQUIRED', message: 'Forged', requestId: 'spoofed' }),
+        { status: 401, headers: { 'Content-Type': 'text/plain', 'X-Request-Id': 'req_header' } },
+      ),
+    })
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({
+      code: 'AUTH_REQUIRED', message: 'Request failed with status 401.', requestId: 'req_header',
+    })
+    expect(client.getCustomerInfoSnapshot()).toEqual(initial)
+  })
+
   test('getCustomerInfo() clears cache on 401 AUTH_REQUIRED, blocks older stale responses, and allows newer ones', async () => {
     const resolvers: Array<(res: Response) => void> = []
     const client = createAppActor({
@@ -489,7 +507,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect(emitted).toEqual([null, fresh])
   })
 
-  test('getCustomerInfo() preserves cached customerInfo on transient 503 NETWORK_ERROR, 429 RATE_LIMITED, and ABORTED', async () => {
+  test('getCustomerInfo() preserves cached customerInfo on transient 503 SERVER_ERROR, 429 RATE_LIMITED, and ABORTED', async () => {
     const initial = makeCustomerInfo()
     let mode: '503' | '429' | 'abort' = '503'
     const client = createAppActor({
@@ -512,7 +530,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
       }) as unknown as typeof fetch,
     })
 
-    await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+    await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'SERVER_ERROR' })
     expect(client.getCustomerInfoSnapshot()).toEqual(initial)
     expect(client.hasEntitlement('premium')).toBe(true)
 
@@ -555,10 +573,10 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), openCustomerPor
     expect(emitted).toHaveLength(0)
 
     body = { code: 'FORBIDDEN', message: 'Forbidden', requestId: 'req_403' }
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'FORBIDDEN' })
     status = 503
     body = { message: 'Unavailable', requestId: 'req_503' }
-    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+    await expect(client.openCustomerPortal()).rejects.toMatchObject({ code: 'SERVER_ERROR' })
     status = 401
     body = { code: 'AUTH_REQUIRED', message: 'Session expired.', retryable: false, requestId: 'req_401' }
     await expect(client.checkout(SAMPLE_PKG, { mode: 'guest' })).rejects.toMatchObject({

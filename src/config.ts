@@ -50,7 +50,7 @@ function configError(
     code,
     message,
     retryable: false,
-    requestId: 'client_config',
+    requestId: null,
   })
 }
 
@@ -212,12 +212,12 @@ export function validateConfig(
 
   const rawOfferings = config.initialOfferings ?? null
   const initialOfferings =
-    rawOfferings !== null ? parseOfferingsResult(rawOfferings, environment, 'client_config') : null
+    rawOfferings !== null ? parseOfferingsResult(rawOfferings, environment, null) : null
 
   const rawCustomerInfo =
     session === 'guest' ? null : ((config as { initialCustomerInfo?: CustomerInfo | null }).initialCustomerInfo ?? null)
   const initialCustomerInfo =
-    rawCustomerInfo !== null ? parseCustomerInfo(rawCustomerInfo, environment, 'client_config') : null
+    rawCustomerInfo !== null ? parseCustomerInfo(rawCustomerInfo, environment, null) : null
 
   const signingKeys = normalizeSigningKeys(signingOverrides?.signingKeys)
   const signingPublicKey = normalizeEd25519PublicKey(signingOverrides?.signingPublicKey, 'signingPublicKey')

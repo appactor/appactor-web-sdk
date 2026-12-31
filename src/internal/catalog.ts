@@ -1,5 +1,5 @@
 import { AppActorError } from '../errors.js'
-import { createAbortedError, normalizeErrorResponse } from './error-utils.js'
+import { createAbortedError, extractRequestId, normalizeErrorResponse } from './error-utils.js'
 import type {
   AppActorEnvironment,
   RequestOptions,
@@ -8,7 +8,7 @@ import type {
   WebPackage,
 } from '../types.js'
 import type { ClientCore } from './core.js'
-import { extractRequestId, safeParseJson } from './http.js'
+import { parseJsonErrorBody, safeParseJson } from './http.js'
 import { sha256Hex, verifyCatalogResponse } from './signature.js'
 
 const VALID_BILLING_UNITS = new Set<string>(['day', 'week', 'month', 'year'])
@@ -17,7 +17,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function invalidCatalogError(requestId: string, message: string): AppActorError {
+function invalidCatalogError(requestId: string | null, message: string): AppActorError {
   return new AppActorError({
     code: 'VALIDATION_ERROR',
     message,
@@ -63,7 +63,7 @@ export function normalizeInitialOfferings(seed: WebOfferingsResult): WebOffering
   }
 }
 
-function parsePackage(raw: unknown, requestId: string): WebPackage {
+function parsePackage(raw: unknown, requestId: string | null): WebPackage {
   if (!isPlainObject(raw)) {
     throw invalidCatalogError(requestId, 'Invalid package entry in catalog response.')
   }
@@ -121,7 +121,7 @@ function parsePackage(raw: unknown, requestId: string): WebPackage {
   }
 }
 
-function parseOffering(raw: unknown, requestId: string): WebOffering {
+function parseOffering(raw: unknown, requestId: string | null): WebOffering {
   if (!isPlainObject(raw)) {
     throw invalidCatalogError(requestId, 'Invalid offering entry in catalog response.')
   }
@@ -145,7 +145,7 @@ function parseOffering(raw: unknown, requestId: string): WebOffering {
 export function parseOfferingsResult(
   raw: unknown,
   expectedEnv: AppActorEnvironment,
-  requestId: string,
+  requestId: string | null,
 ): WebOfferingsResult {
   if (!isPlainObject(raw)) {
     throw invalidCatalogError(requestId, 'Invalid catalog offerings payload.')
@@ -172,7 +172,7 @@ export function parseOfferingsResult(
 function parseOfferingsEnvelope(
   envelope: unknown,
   expectedEnv: AppActorEnvironment,
-  requestId: string,
+  requestId: string | null,
 ): WebOfferingsResult {
   if (!isPlainObject(envelope) || !isPlainObject(envelope.data)) {
     throw invalidCatalogError(requestId, 'Invalid catalog offerings envelope.')
@@ -183,7 +183,7 @@ function parseOfferingsEnvelope(
 export async function fetchWebOfferings(core: ClientCore, opts?: RequestOptions): Promise<WebOfferingsResult> {
   core.assertActive(opts?.signal)
   const isCancelled = () => core.isDestroyed() || Boolean(opts?.signal?.aborted)
-  const assertStillCurrent = (requestId?: string) => {
+  const assertStillCurrent = (requestId?: string | null) => {
     if (isCancelled()) {
       throw createAbortedError(requestId)
     }
@@ -205,44 +205,8 @@ export async function fetchWebOfferings(core: ClientCore, opts?: RequestOptions)
 
   assertStillCurrent(raw.requestId)
   if (raw.status < 200 || raw.status >= 300) {
-    const headerRequestId = extractRequestId(raw.headers)
-    const contentType = (raw.headers.get('content-type') ?? '').toLowerCase()
-    if (raw.status === 404 && contentType.includes('application/json')) {
-      let parsedBody: unknown
-      try {
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(raw.bytes)
-        const parsed = text.length > 0 ? safeParseJson(text) : undefined
-        if (parsed?.ok) {
-          parsedBody = parsed.value
-        }
-      } catch {
-      }
-      const envelope = isPlainObject(parsedBody) ? parsedBody : undefined
-      const apiError = envelope && isPlainObject(envelope.error) ? envelope.error : undefined
-      const source = apiError ?? envelope
-      if (source?.code === 'MISSING_WEB_OFFERING') {
-        const message =
-          typeof source.message === 'string' && source.message.length > 0
-            ? source.message
-            : undefined
-        const bodyRequestId =
-          typeof envelope?.requestId === 'string' && envelope.requestId.length > 0
-            ? envelope.requestId
-            : undefined
-        const safeRequestId = headerRequestId !== 'unknown' ? headerRequestId : bodyRequestId
-        throw normalizeErrorResponse(
-          raw.status,
-          {
-            code: 'MISSING_WEB_OFFERING',
-            ...(message !== undefined ? { message } : {}),
-            ...(safeRequestId !== undefined ? { requestId: safeRequestId } : {}),
-          },
-          raw.headers,
-          headerRequestId,
-        )
-      }
-    }
-    throw normalizeErrorResponse(raw.status, undefined, raw.headers, headerRequestId)
+    const body = parseJsonErrorBody(raw.headers, raw.bytes)
+    throw normalizeErrorResponse(raw.status, body, raw.headers, raw.requestId ?? undefined)
   }
 
   try {

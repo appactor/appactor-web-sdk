@@ -15,7 +15,7 @@ Configure `@appactor/web` to authenticate browser billing requests directly agai
 - **`azp` origin check:** AppActor validates the JWT `azp` (authorized party) claim against your configured allowed origins.
 - **`Allowed origins` textarea:** Leave the field blank when you do not want to restrict `azp` origins.
 - **Token refresh:** Short-lived session tokens are refreshed automatically through `getToken()`.
-- **Fail closed:** Missing or rejected tokens throw `AUTH_REQUIRED` and never fall back to `guest`.
+- **Fail closed:** A missing token raises `AUTH_REQUIRED`. A failed JWT verification raises `INVALID_IDENTITY_TOKEN`. Neither falls back to `guest`.
 
 ## 1. Configure Clerk & AppActor
 
@@ -51,7 +51,7 @@ const appactor = createAppActor({
 })
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  // info is CustomerInfo | null (null when cleared on sign-out, account switch, or unrecoverable 401)
+  // info is CustomerInfo | null (null when cleared on sign-out or account switch)
   console.log('premium:', appactor.hasEntitlement('premium', info))
 })
 ```
@@ -81,7 +81,7 @@ async function startCheckout() {
     }
     window.location.assign(url)
   } catch (err) {
-    if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
+    if (isAppActorError(err) && (err.code === 'AUTH_REQUIRED' || err.code === 'INVALID_IDENTITY_TOKEN')) {
       // Open Clerk sign-in modal.
     }
   }

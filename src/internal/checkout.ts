@@ -23,7 +23,7 @@ import type {
   WebUtmParams,
 } from '../types.js'
 import { type ClientCore } from './core.js'
-import { combineAbortSignals, getHttpErrorStatus, type HttpResponse } from './http.js'
+import { combineAbortSignals, isAuthRequiredResponse, type HttpResponse } from './http.js'
 
 const MAX_UTM_VALUE_LENGTH = 200
 const MAX_EMAIL_LENGTH = 254
@@ -56,7 +56,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function validationError(message: string, requestId = 'client_validation'): AppActorError {
+function validationError(message: string, requestId: string | null = null): AppActorError {
   return new AppActorError({
     code: 'VALIDATION_ERROR',
     message,
@@ -83,7 +83,7 @@ function assertStillActive(
   core: ClientCore,
   requestEpoch: number,
   signal?: AbortSignal,
-  requestId?: string,
+  requestId?: string | null,
 ): void {
   if (core.isDestroyed() || requestEpoch !== core.getEpoch() || signal?.aborted) {
     throw createAbortedError(requestId)
@@ -110,12 +110,7 @@ async function requestBackendJson<T>(
       csrf: true,
     })
   } catch (err) {
-    if (
-      clearOnAuthRequired &&
-      isAppActorError(err) &&
-      getHttpErrorStatus(err) === 401 &&
-      err.code === 'AUTH_REQUIRED'
-    ) {
+    if (clearOnAuthRequired && isAppActorError(err) && isAuthRequiredResponse(err)) {
       core.clearCustomerInfo(requestEpoch, requestSeq, true)
     }
     throw err
@@ -125,7 +120,7 @@ async function requestBackendJson<T>(
 function requireNonEmptyString(
   value: unknown,
   field: string,
-  requestId = 'client_validation',
+  requestId: string | null = null,
 ): string {
   if (typeof value !== 'string') {
     throw validationError(`${field} must be a non-empty string.`, requestId)
@@ -137,7 +132,7 @@ function requireNonEmptyString(
   return trimmed
 }
 
-function validateAttemptId(value: unknown, requestId = 'client_validation'): string {
+function validateAttemptId(value: unknown, requestId: string | null = null): string {
   if (
     typeof value !== 'string' ||
     value.length === 0 ||
@@ -155,7 +150,7 @@ const UNSAFE_URL_CHARS_RE = /[\x00-\x1f\x7f\\]/
 function requireValidUrl(
   value: unknown,
   field: string,
-  requestId: string,
+  requestId: string | null,
   environment: AppActorEnvironment,
 ): string {
   if (
@@ -516,7 +511,7 @@ function waitForVisibleDelay(
 function parseCheckoutAttempt(
   raw: unknown,
   expectedEnv: AppActorEnvironment,
-  requestId: string,
+  requestId: string | null,
 ): CheckoutAttempt {
   if (!isPlainObject(raw)) {
     throw validationError('Invalid checkout attempt response.', requestId)
@@ -580,7 +575,7 @@ function parseCheckoutAttempt(
   }
 }
 
-function parseEntitlement(raw: unknown, requestId: string): CustomerEntitlement {
+function parseEntitlement(raw: unknown, requestId: string | null): CustomerEntitlement {
   if (!isPlainObject(raw)) {
     throw validationError('Invalid entitlement entry in response.', requestId)
   }
@@ -599,7 +594,7 @@ function parseEntitlement(raw: unknown, requestId: string): CustomerEntitlement 
   return { key, isActive, status, store, productId, expiresAt, willRenew }
 }
 
-function parseSubscription(raw: unknown, requestId: string): CustomerSubscription {
+function parseSubscription(raw: unknown, requestId: string | null): CustomerSubscription {
   if (!isPlainObject(raw)) {
     throw validationError('Invalid subscription entry in response.', requestId)
   }
@@ -620,7 +615,7 @@ function parseSubscription(raw: unknown, requestId: string): CustomerSubscriptio
 export function parseCustomerInfo(
   raw: unknown,
   expectedEnv: AppActorEnvironment,
-  requestId: string,
+  requestId: string | null,
 ): CustomerInfo {
   if (!isPlainObject(raw)) {
     throw validationError('Invalid entitlements response.', requestId)
@@ -775,7 +770,7 @@ export async function resumeCheckoutAttempt(
   for (let i = 0; i < CHECKOUT_POLL_DELAYS_MS.length; i += 1) {
     await waitForVisibleDelay(core, pollEpoch, nextDelayMs, opts?.signal)
     let data: unknown
-    let requestId: string
+    let requestId: string | null
     try {
       if (core.config.session === 'backend') {
         const res = await core.http.requestJson<unknown>({
@@ -815,6 +810,7 @@ export async function resumeCheckoutAttempt(
         isAppActorError(err) &&
         err.retryable &&
         err.code !== 'ABORTED' &&
+        err.status !== 401 &&
         err.code !== 'AUTH_REQUIRED' &&
         !core.isDestroyed() &&
         pollEpoch === core.getEpoch() &&
@@ -847,7 +843,7 @@ export async function resumeCheckoutAttempt(
         const refreshController = new AbortController()
         const combined = combineAbortSignals([opts?.signal, refreshController.signal])
         const timerId = setTimeout(() => {
-          refreshController.abort(createAbortedError('client_refresh_timeout', 'Customer info refresh timed out.'))
+          refreshController.abort(createAbortedError(null, 'Customer info refresh timed out.'))
         }, refreshTimeoutMs)
         try {
           await fetchCustomerInfo(core, { signal: combined.signal }).catch(() => undefined)
@@ -958,7 +954,7 @@ export async function fetchCustomerInfo(
   assertSessionAllowed(core, 'getCustomerInfo()', ['backend', 'direct'])
 
   let data: unknown
-  let requestId: string
+  let requestId: string | null
   let commitEpoch: number
   let commitSeq: number
 

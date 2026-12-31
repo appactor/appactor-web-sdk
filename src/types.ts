@@ -4,7 +4,16 @@ export type CheckoutAttemptStatus = 'pending_payment' | 'claimable' | 'claimed' 
 export type AccessStatus = 'active' | 'inactive' | 'unknown'
 
 export type AppActorErrorCode =
+  | 'INVALID_API_KEY'
+  | 'INVALID_IDENTITY_TOKEN'
+  | 'INVALID_GUEST_SECRET'
   | 'AUTH_REQUIRED'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'RATE_LIMITED'
+  | 'SERVER_ERROR'
+  | 'NETWORK_ERROR'
   | 'IDENTITY_AUTH_DISABLED'
   | 'GUEST_CHECKOUT_DISABLED'
   | 'GUEST_RECOVERY_DISABLED'
@@ -16,9 +25,7 @@ export type AppActorErrorCode =
   | 'INVALID_ENVIRONMENT'
   | 'LINK_EXPIRED'
   | 'PAYMENT_NOT_CONFIRMED'
-  | 'RATE_LIMITED'
   | 'SIGNATURE_INVALID'
-  | 'NETWORK_ERROR'
   | 'ABORTED'
   | 'MISSING_WEB_OFFERING'
   | 'VALIDATION_ERROR'
@@ -27,7 +34,8 @@ export interface AppActorErrorShape {
   code: AppActorErrorCode
   message: string
   retryable: boolean
-  requestId: string
+  /** Server request ID, or null if none was provided. */
+  requestId: string | null
   status?: number
   retryAfterMs?: number
   details?: Record<string, unknown>

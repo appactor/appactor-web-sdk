@@ -1,11 +1,13 @@
 import { AppActorError, isAppActorError } from '../errors.js'
 import {
   createAbortedError,
+  errorSource,
+  extractRequestId,
   isAbortError,
   normalizeErrorResponse,
 } from './error-utils.js'
 import type { ClientCore } from './core.js'
-import { combineAbortSignals, extractRequestId, raceAbort, safeParseJson } from './http.js'
+import { combineAbortSignals, isJsonResponse, parseJsonErrorBody, raceAbort, safeParseJson } from './http.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_PLAUSIBLE_TIMESTAMP,
@@ -15,6 +17,13 @@ import {
   verifyNonceResponse,
 } from './signature.js'
 
+const BILLING_AUTH_CODES = new Set([
+  'AUTH_ERROR',
+  'INVALID_API_KEY',
+  'INVALID_GUEST_SECRET',
+  'INVALID_IDENTITY_TOKEN',
+  'AUTH_REQUIRED',
+])
 const GUEST_SECRET_RE = /^[0-9a-f]{64}$/
 const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/
 const CLOCK_RECALIBRATION_DRIFT_SECONDS = 15
@@ -39,7 +48,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function authRequiredError(
   message = 'Authentication is required.',
-  requestId = 'client_auth_required',
+  requestId: string | null = null,
   status?: number,
 ): AppActorError {
   return new AppActorError({
@@ -49,6 +58,10 @@ function authRequiredError(
     requestId,
     ...(status !== undefined ? { status } : {}),
   })
+}
+
+function isIdentityFailure(error: AppActorError): boolean {
+  return error.code === 'INVALID_IDENTITY_TOKEN' || error.code === 'AUTH_REQUIRED'
 }
 
 function isTransientTokenError(err: unknown): boolean {
@@ -83,6 +96,7 @@ export function redactSecretFromError(err: unknown, secret: string): unknown {
     return err
   }
   const hasCause = 'cause' in err || err.cause !== undefined
+  const requestId = secret && err.requestId?.includes(secret) ? null : err.requestId
   const message = secret ? redactText(err.message, secret) : err.message
   const details =
     err.details !== undefined
@@ -90,14 +104,19 @@ export function redactSecretFromError(err: unknown, secret: string): unknown {
         ? (redactValue(err.details, secret) as Record<string, unknown>)
         : err.details
       : undefined
-  if (!hasCause && message === err.message && JSON.stringify(details) === JSON.stringify(err.details)) {
+  if (
+    !hasCause &&
+    requestId === err.requestId &&
+    message === err.message &&
+    JSON.stringify(details) === JSON.stringify(err.details)
+  ) {
     return err
   }
   return new AppActorError({
     code: err.code,
     message,
     retryable: err.retryable,
-    requestId: err.requestId,
+    requestId,
     ...(err.status !== undefined ? { status: err.status } : {}),
     ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
     ...(details !== undefined ? { details } : {}),
@@ -178,9 +197,13 @@ export interface BillingRequestOptions {
 
 export interface BillingResponse {
   data: unknown
-  requestId: string
+  requestId: string | null
   epoch: number
 }
+
+type BillingAttempt =
+  | ({ kind: 'ok' } & BillingResponse)
+  | { kind: 'unauthorized'; error: AppActorError; verified: boolean }
 
 export interface BillingRuntime {
   request(options: BillingRequestOptions): Promise<BillingResponse>
@@ -200,9 +223,9 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
   let guestStorageKeyPromise: Promise<string> | null = null
   let inFlightGuestSecretPromise: Promise<string> | null = null
 
-  const assertRequestActive = (signal?: AbortSignal, expectedEpoch?: number, requestId?: string) => {
+  const assertRequestActive = (signal?: AbortSignal, expectedEpoch?: number, requestId?: string | null) => {
     if (core.isDestroyed()) {
-      throw createAbortedError(requestId ?? 'client_destroyed', 'AppActor client has been destroyed.')
+      throw createAbortedError(requestId, 'AppActor client has been destroyed.')
     }
     if (signal?.aborted) {
       throw createAbortedError(requestId)
@@ -255,7 +278,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
             code: 'NETWORK_ERROR',
             message: 'Network error while acquiring authentication token.',
             retryable: true,
-            requestId: 'client_token_network_error',
+            requestId: null,
           })
         }
         throw authRequiredError('Failed to acquire authentication token.')
@@ -389,7 +412,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
     rawBody: string | undefined,
     reqBodyBytes: Uint8Array,
     runEpoch: number,
-  ): Promise<{ kind: 'ok'; data: unknown; requestId: string; epoch: number } | { kind: 'unauthorized'; error: AppActorError }> => {
+  ): Promise<BillingAttempt> => {
     const url = `${core.config.apiBaseUrl}${options.path}`
     const nonce = randomHexBytes(16)
     const headers: Record<string, string> = {
@@ -424,28 +447,10 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
 
     assertRequestActive(options.signal, runEpoch, raw.requestId)
 
-    const decodeBody = () => {
-      try {
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(raw.bytes)
-        const parsed = text.length > 0 ? safeParseJson(text) : undefined
-        return { text, parsed }
-      } catch {
-        return { text: '', parsed: { ok: false as const } }
-      }
-    }
-
-    if (raw.status === 401) {
-      const requestId = extractRequestId(raw.headers)
-      const err = redactSecretFromError(
-        authRequiredError('Authentication is required.', requestId, 401),
-        credential ?? '',
-      ) as AppActorError
-      return { kind: 'unauthorized', error: err }
-    }
-
     const hasSignatureHeaders =
       raw.headers.has('X-AppActor-Signature') ||
-      raw.headers.has('X-AppActor-Request-Nonce')
+      raw.headers.has('X-AppActor-Request-Nonce') ||
+      raw.headers.has('X-AppActor-Signature-Timestamp')
     if (
       (raw.status === 408 ||
         raw.status === 429 ||
@@ -454,14 +459,14 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         raw.status === 504) &&
       !hasSignatureHeaders
     ) {
-      const headerOnlyRequestId = extractRequestId(raw.headers)
-      const normalized = normalizeErrorResponse(raw.status, undefined, raw.headers, headerOnlyRequestId)
+      const normalized = normalizeErrorResponse(raw.status, undefined, raw.headers)
       throw redactSecretFromError(normalized, credential ?? '')
     }
 
-    const contentType = (raw.headers.get('content-type') ?? '').toLowerCase()
-    const isJson = contentType.includes('application/json')
-    const shouldVerify = (raw.status >= 200 && raw.status < 300) || isJson
+    const ok = raw.status >= 200 && raw.status < 300
+    // The API omits signatures on 401. If signature headers are present, verify them.
+    const unsigned401 = raw.status === 401 && !hasSignatureHeaders
+    const shouldVerify = ok || (!unsigned401 && (isJsonResponse(raw.headers) || hasSignatureHeaders))
     if (shouldVerify) {
       const canCalibrate =
         options.path.startsWith('/v1/billing/') &&
@@ -525,23 +530,35 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
       assertRequestActive(options.signal, runEpoch, raw.requestId)
     }
 
-    if (raw.status < 200 || raw.status >= 300) {
-      const parsedBody = shouldVerify
-        ? (() => {
-            const { parsed } = decodeBody()
-            return parsed?.ok ? parsed.value : undefined
-          })()
-        : undefined
-      const requestId = shouldVerify ? extractRequestId(raw.headers, parsedBody) : extractRequestId(raw.headers)
-      const normalized = normalizeErrorResponse(raw.status, parsedBody, raw.headers, requestId)
-      throw redactSecretFromError(normalized, credential ?? '')
+    if (!ok) {
+      const body = parseJsonErrorBody(raw.headers, raw.bytes)
+      if (raw.status === 401) {
+        const source = errorSource(body)
+        const code = source?.code
+        // Only explicit auth diagnostics may prompt a token refresh. Never take
+        // retry policy, customer data or arbitrary details from an unsigned 401.
+        if (typeof code !== 'string' || !BILLING_AUTH_CODES.has(code)) {
+          const fallback = authRequiredError('Authentication is required.', raw.requestId, 401)
+          throw redactSecretFromError(fallback, credential ?? '')
+        }
+        const normalized = normalizeErrorResponse(
+          401,
+          { error: { code, message: source?.message } },
+          raw.headers,
+          raw.requestId ?? extractRequestId(null, body),
+        )
+        const error = redactSecretFromError(normalized, credential ?? '') as AppActorError
+        if (!isIdentityFailure(error)) throw error
+        return { kind: 'unauthorized', error, verified: !unsigned401 }
+      }
+      throw redactSecretFromError(normalizeErrorResponse(raw.status, body, raw.headers), credential ?? '')
     }
 
-    const { text, parsed } = decodeBody()
-    const parsedBody = parsed?.ok ? parsed.value : undefined
+    // Successful responses have already passed strict UTF-8 and signature verification.
+    const parsed = safeParseJson(new TextDecoder().decode(raw.bytes))
+    const parsedBody = parsed.ok ? parsed.value : undefined
     const requestId = extractRequestId(raw.headers, parsedBody)
-
-    if (text.length === 0 || !parsed?.ok || !isPlainObject(parsed.value) || !Object.hasOwn(parsed.value, 'data')) {
+    if (!isPlainObject(parsedBody) || !Object.hasOwn(parsedBody, 'data')) {
       throw new AppActorError({
         code: 'VALIDATION_ERROR',
         message: 'Invalid billing response envelope.',
@@ -552,7 +569,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
 
     return {
       kind: 'ok',
-      data: parsed.value.data,
+      data: parsedBody.data,
       requestId,
       epoch: runEpoch,
     }
@@ -589,7 +606,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         acquired = await acquireDirectToken({ forceRefresh: false, signal: options.signal })
       } catch (err) {
         assertRequestActive(options.signal, options.expectedEpoch)
-        if (isAppActorError(err) && err.code === 'AUTH_REQUIRED') {
+        if (isAppActorError(err) && isIdentityFailure(err)) {
           clearDirectSessionState()
         }
         throw err
@@ -623,58 +640,48 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         lastTokenIdentity = identity
       }
 
-      let runEpoch = core.getEpoch()
+      const runEpoch = core.getEpoch()
       const first = await sendSignedBillingRequest(token, options, rawBody, reqBodyBytes, runEpoch)
       if (first.kind === 'ok') {
         return first
       }
 
+      // An unsigned challenge can prompt one refresh, but cannot invalidate
+      // the session. A normal provider lookup still handles sign-out/switches.
       let refreshedToken: string | null
       try {
         refreshedToken = (await acquireDirectToken({ forceRefresh: true, signal: options.signal })).token
       } catch (err) {
         assertRequestActive(options.signal, runEpoch, first.error.requestId)
-        if (
-          isAppActorError(err) &&
-          (err.code === 'ABORTED' || err.code === 'NETWORK_ERROR' || err.retryable)
-        ) {
-          throw err
-        }
-        clearDirectSessionState()
+        if (!isAppActorError(err) || !isIdentityFailure(err)) throw err
+        if (first.verified) clearDirectSessionState()
         throw first.error
       }
       assertRequestActive(options.signal, runEpoch, first.error.requestId)
 
       if (refreshedToken === null || refreshedToken === token) {
-        clearDirectSessionState()
+        if (first.verified) clearDirectSessionState()
         throw first.error
       }
 
       const refreshedIdentity = await computeTokenIdentity(refreshedToken)
       assertRequestActive(options.signal, runEpoch, first.error.requestId)
-
-      const isJwtSwitch =
-        identity.startsWith('jwt:') &&
-        refreshedIdentity.startsWith('jwt:') &&
-        identity !== refreshedIdentity
-      if (isJwtSwitch) {
-        const newEpoch = core.advanceEpoch()
-        lastTokenIdentity = refreshedIdentity
-        clearTokenSlots()
-        core.clearCustomerInfo(newEpoch, core.nextCustomerInfoSeq(), true)
+      if (identity.startsWith('jwt:') && refreshedIdentity.startsWith('jwt:') && identity !== refreshedIdentity) {
+        if (first.verified) clearDirectSessionState()
         throw first.error
       }
 
-      if (refreshedIdentity !== identity) {
-        lastTokenIdentity = refreshedIdentity
-        core.clearCustomerInfo(core.getEpoch(), core.nextCustomerInfoSeq(), true)
-      }
-
-      runEpoch = core.getEpoch()
+      // Reserve the invalidation before onAttemptStart assigns the retry's commit sequence.
+      const clearSeq = refreshedIdentity !== identity ? core.nextCustomerInfoSeq() : null
       const retry = await sendSignedBillingRequest(refreshedToken, options, rawBody, reqBodyBytes, runEpoch)
+      assertRequestActive(options.signal, runEpoch, retry.kind === 'ok' ? retry.requestId : retry.error.requestId)
       if (retry.kind === 'unauthorized') {
-        clearDirectSessionState()
+        if (retry.verified) clearDirectSessionState()
         throw retry.error
+      }
+      if (clearSeq !== null) {
+        lastTokenIdentity = refreshedIdentity
+        core.clearCustomerInfo(runEpoch, clearSeq, true)
       }
       return retry
     },
