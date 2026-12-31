@@ -55,11 +55,29 @@ export function createCheckoutEvents(config: NormalizedConfig) {
 
     status(attempt: CheckoutAttempt, info?: CustomerInfo) {
       if (!listeners.size) return
-      const { attemptId, status: state, environment, offeringKey, packageKey, redemptionEligible, retryAfterMs } = attempt
+      const {
+        attemptId,
+        status: state,
+        environment,
+        offeringKey,
+        packageKey,
+        redemptionEligible,
+        retryAfterMs,
+        mode,
+        stripeSessionStatus,
+      } = attempt
       // Keep URLs and free-form response fields out of events.
       const customerInfo = info && eventCustomerInfo(info)
       const status = Object.freeze({
-        attemptId, environment, offeringKey, packageKey, status: state, redemptionEligible, retryAfterMs,
+        attemptId,
+        environment,
+        offeringKey,
+        packageKey,
+        status: state,
+        redemptionEligible,
+        retryAfterMs,
+        ...(mode !== undefined ? { mode } : {}),
+        ...(stripeSessionStatus !== undefined ? { stripeSessionStatus } : {}),
         ...(customerInfo && { customerInfo }),
       })
       if (state === 'pending_payment') {

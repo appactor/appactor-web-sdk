@@ -74,19 +74,19 @@ Pass the page's per-response nonce as `scriptNonce` if required by `script-src`.
 Under **Dashboard → App → Stripe policies → Web checkout → Allowed redirect URLs**, register **exact full callback URLs** separately for **Production** and **Sandbox**:
 
 - **Exact full URL match required** — register the hosted `successUrl` and `cancelUrl` or the embedded `returnUrl`, including scheme, host, port, path and query string. Avoid fragments, credentials and wildcards. The example uses the same `/pricing?checkout=return` route for hosted success and embedded returns. The billing portal has its own `returnUrl` derived from your trusted origin.
-- **`bounceBaseUrl`:** Checked against an exact entry in **Allowed redirect URLs** or a matching origin of an allowlisted entry; register the exact `bounceBaseUrl` URL explicitly per environment.
+- **`bounceBaseUrl`:** Checked against an exact entry in **Allowed redirect URLs** or a matching origin of an allowlisted entry; register the exact `bounceBaseUrl` URL explicitly per environment. For iOS Safari Universal Links, use a dedicated allowlisted subdomain such as `https://go.example.com/redeem`, since Safari keeps same-origin navigations in-browser instead of opening the app.
 - Production requires non-loopback `https://` URLs; Sandbox allows `https://` or loopback `http://` (`localhost`, `*.localhost`, `127.0.0.1`, `::1`, `[::1]`).
 - Example entries to register per environment:
   - **Production** (**Allowed redirect URLs**):
     - Hosted `successUrl` or embedded `returnUrl` — `https://example.com/pricing?checkout=return`
     - `cancelUrl`: `https://example.com/pricing?checkout=cancelled`
     - Portal `returnUrl` — `https://example.com/account`
-    - `bounceBaseUrl`: `https://example.com/redeem`
+    - `bounceBaseUrl`: `https://go.example.com/redeem`
   - **Sandbox** (**Allowed redirect URLs**):
     - Hosted `successUrl` or embedded `returnUrl` — `http://localhost:3000/pricing?checkout=return`
     - `cancelUrl`: `http://localhost:3000/pricing?checkout=cancelled`
     - Portal `returnUrl` — `http://localhost:3000/account`
-    - `bounceBaseUrl`: `http://localhost:3000/redeem`
+    - `bounceBaseUrl`: `http://go.localhost:3000/redeem`
 
 ## 1. Initialize Browser Client
 
@@ -163,9 +163,9 @@ export async function manageBilling() {
 
 For inline card payments, the SDK polls the BFF status route automatically before invoking any optional `onComplete` callback. Handle `checkout.completed` in the listener above to display confirmed access or enable redemption when `event.status.redemptionEligible` is true. Use `onComplete` only for UI cleanup. For redirect methods such as iDEAL, or when using `'always'`, run `handleCheckoutReturn()` on the return page. See the [handle lifecycle](../README.md#embedded-checkout) for mounting, unmounting and destroying the form.
 
-The SDK tracks the pending ID in this tab. If your server restores the ID separately, call `resumeCheckout(attemptId)`. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so reloads and App Store round-trips still resume; terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. Keep the returned `attempt.attemptId` for redemption. The BFF manages the guest cookie, so `storagePersisted` is exclusive to `session: 'guest'`.
+The SDK tracks the pending ID in this tab. If your server restores the ID separately, call `resumeCheckout(attemptId)`. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so reloads and App Store round-trips still resume; terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. A `404 NOT_FOUND` response also clears the matching pending ID, and `clearPendingCheckout()` clears it manually (for example if the buyer abandons a `pending_payment` attempt whose `stripeSessionStatus === 'open'`). Keep the returned `attempt.attemptId` for redemption. The BFF manages the guest cookie, so `storagePersisted` is exclusive to `session: 'guest'`.
 
-A claimed checkout already attempts to refresh customer info. If the refresh fails, `customerInfo` is absent. An explicit BFF 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` during status polling clears the customer snapshot. See [SDK errors](../README.md#error-handling) for the canonical codes.
+A claimed account checkout already attempts to refresh customer info. A claimed guest checkout (`mode: 'guest'`) skips that refresh. If the refresh fails, `customerInfo` is absent. An explicit BFF 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` during account status polling clears the customer snapshot. See [SDK errors](../README.md#error-handling) for the canonical codes.
 
 ## 2. Self-Contained Server Handler Examples (Fetch API / Workers / Node)
 

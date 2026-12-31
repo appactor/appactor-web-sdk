@@ -6,6 +6,7 @@ import {
   errorSource,
   extractRequestId,
   isIdentityFailure,
+  markIfConfirmedNotFound,
   normalizeErrorResponse,
 } from './error-utils.js'
 import { isJsonResponse, parseJsonErrorBody, safeParseJson } from './http.js'
@@ -207,7 +208,11 @@ export async function sendSignedBillingRequest(
       if (!isIdentityFailure(error)) throw error
       return { kind: 'unauthorized', error, verified: !unsigned401 }
     }
-    throw redactSecretFromError(normalizeErrorResponse(raw.status, body, raw.headers), credential ?? '')
+    const err = redactSecretFromError(normalizeErrorResponse(raw.status, body, raw.headers), credential ?? '')
+    if (isAppActorError(err)) {
+      markIfConfirmedNotFound(err, body)
+    }
+    throw err
   }
 
   // Successful responses have already passed strict UTF-8 and signature verification.

@@ -9,6 +9,7 @@ import type {
 } from '../types.js'
 import type { ClientCore } from './core.js'
 import { fetchCustomerInfo } from './customer.js'
+import { isConfirmedNotFoundError } from './error-utils.js'
 import { requestBackendJson } from './http.js'
 import { isPendingAttemptId } from './session-storage.js'
 import {
@@ -171,6 +172,8 @@ function parseCheckoutAttempt(
     status,
     redemptionEligible,
     retryAfterMs,
+    mode,
+    stripeSessionStatus,
     closedReason,
     claimExpiresAt,
     portalUrl,
@@ -193,6 +196,13 @@ function parseCheckoutAttempt(
   if (typeof retryAfterMs !== 'number' || !Number.isFinite(retryAfterMs) || retryAfterMs < 0) {
     throw validationError('Invalid retryAfterMs in checkout attempt response.', requestId)
   }
+  const validatedMode = mode === 'account' || mode === 'guest' ? mode : undefined
+  const validatedStripeSessionStatus =
+    stripeSessionStatus === 'open' ||
+    stripeSessionStatus === 'complete' ||
+    stripeSessionStatus === 'expired'
+      ? stripeSessionStatus
+      : undefined
   if (closedReason !== undefined && typeof closedReason !== 'string') {
     throw validationError('Invalid closedReason in checkout attempt response.', requestId)
   }
@@ -216,6 +226,10 @@ function parseCheckoutAttempt(
     status: status as CheckoutAttemptStatus,
     redemptionEligible,
     retryAfterMs,
+    ...(validatedMode !== undefined ? { mode: validatedMode } : {}),
+    ...(validatedStripeSessionStatus !== undefined
+      ? { stripeSessionStatus: validatedStripeSessionStatus }
+      : {}),
     ...(closedReason !== undefined ? { closedReason } : {}),
     ...(claimExpiresAt !== undefined ? { claimExpiresAt } : {}),
     ...(validatedPortalUrl !== undefined ? { portalUrl: validatedPortalUrl } : {}),
@@ -242,6 +256,7 @@ export async function resumeCheckoutAttempt(
   }
   const encodedId = encodeURIComponent(id)
   const env = core.config.environment
+  const storedMode = core.pendingCheckout.getMode(id)
 
   let latest!: CheckoutAttempt
   let nextDelayMs: number = CHECKOUT_POLL_DELAYS_MS[0]
@@ -251,11 +266,16 @@ export async function resumeCheckoutAttempt(
     let requestId: string | null
     try {
       if (core.config.session === 'backend') {
-        const res = await requestBackendJson<unknown>(core, pollEpoch, core.nextCustomerInfoSeq(), {
-          url: `${core.config.basePath}/checkout/${encodedId}`,
-          method: 'GET',
-          signal: opts?.signal,
-        })
+        const res = await requestBackendJson<unknown>(
+          core,
+          pollEpoch,
+          storedMode === 'guest' ? null : core.nextCustomerInfoSeq(),
+          {
+            url: `${core.config.basePath}/checkout/${encodedId}`,
+            method: 'GET',
+            signal: opts?.signal,
+          },
+        )
         assertStillActive(core, pollEpoch, opts?.signal, res.requestId)
         data = res.data
         requestId = res.requestId
@@ -291,6 +311,14 @@ export async function resumeCheckoutAttempt(
         err.code !== 'AUTH_REQUIRED' &&
         !isCancelled(core, pollEpoch, opts?.signal)
       if (!canRetry) {
+        if (
+          isAppActorError(err) &&
+          isConfirmedNotFoundError(err) &&
+          !isCancelled(core, pollEpoch, opts?.signal) &&
+          core.pendingCheckout.get() === id
+        ) {
+          core.pendingCheckout.clear(id)
+        }
         throw err
       }
       nextDelayMs =
@@ -307,10 +335,13 @@ export async function resumeCheckoutAttempt(
       if (latest.status !== 'claimable' || !latest.redemptionEligible) {
         core.pendingCheckout.clear(id)
       }
+      const isGuestCheckout =
+        latest.mode === 'guest' || (latest.mode === undefined && storedMode === 'guest')
       let customerInfo: CustomerInfo | undefined
       if (
         latest.status === 'claimed' &&
-        (core.config.session === 'backend' || core.config.session === 'direct') &&
+        (core.config.session === 'direct' ||
+          (core.config.session === 'backend' && !isGuestCheckout)) &&
         !isCancelled(core, pollEpoch, opts?.signal)
       ) {
         const refreshTimeoutMs = Math.min(core.config.timeoutMs, 5_000)

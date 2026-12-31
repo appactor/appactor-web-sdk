@@ -117,6 +117,10 @@ export function createPendingCheckout(config: NormalizedConfig) {
 
   return {
     get: () => read()?.id ?? null,
+    getMode(attemptId: string): Entry['mode'] {
+      const entry = read()
+      return entry?.id === attemptId ? entry.mode : undefined
+    },
     set(id: string, mode?: Entry['mode']) {
       memory = { id, mode }
       const value = mode ? `${mode}:${id}` : id

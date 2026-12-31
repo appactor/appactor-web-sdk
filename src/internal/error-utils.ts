@@ -217,3 +217,22 @@ export function authRequiredError(
 export function isIdentityFailure(error: AppActorError): boolean {
   return error.code === 'INVALID_IDENTITY_TOKEN' || error.code === 'AUTH_REQUIRED'
 }
+
+const CONFIRMED_NOT_FOUND_CODES = new Set<string>(['NOT_FOUND', 'RESOURCE_NOT_FOUND'])
+const confirmedNotFoundResponses = new WeakSet<AppActorError>()
+
+export function markIfConfirmedNotFound(error: AppActorError, body: unknown): void {
+  if (error.status !== 404 || error.code !== 'NOT_FOUND') return
+  const code = errorSource(body)?.code
+  if (typeof code === 'string' && CONFIRMED_NOT_FOUND_CODES.has(code)) {
+    confirmedNotFoundResponses.add(error)
+  }
+}
+
+export function isConfirmedNotFoundError(error: AppActorError): boolean {
+  return (
+    error.status === 404 &&
+    error.code === 'NOT_FOUND' &&
+    confirmedNotFoundResponses.has(error)
+  )
+}

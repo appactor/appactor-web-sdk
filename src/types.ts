@@ -95,6 +95,8 @@ export interface CheckoutAttempt {
   readonly redemptionEligible: boolean
   /** Suggested delay in milliseconds for caller-driven follow-up polling if `resumeCheckout()` returns `pending_payment`. */
   readonly retryAfterMs: number
+  readonly mode?: 'account' | 'guest'
+  readonly stripeSessionStatus?: 'open' | 'complete' | 'expired'
   readonly closedReason?: string
   readonly claimExpiresAt?: string
   /** Permanent per-environment Stripe Customer Portal login URL (guest status reads when configured). */
@@ -313,6 +315,8 @@ interface BaseAppActorClient<MountOptions = Omit<MountCheckoutOptions, 'mode'>> 
   mountCheckout(pkg: WebPackage, opts: MountOptions): EmbeddedCheckoutHandle
   /** Returns this tab's pending checkout ID, or null if none is available. */
   getPendingCheckoutAttemptId(): string | null
+  /** Clears this tab's pending checkout ID. Idempotent and safe after destroy(). */
+  clearPendingCheckout(): void
   /** Polls this tab's pending checkout. Rejects with VALIDATION_ERROR if there is none. */
   resumeCheckout(opts?: ResumeCheckoutOptions): Promise<CheckoutStatusResult>
   /** Polls an explicit attempt, defaulting to this tab's pending checkout if omitted. */
