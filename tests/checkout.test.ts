@@ -891,10 +891,67 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
         expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
       }
       expect(result.status).toBe(status)
-      expect(client.getPendingCheckoutAttemptId()).toBeNull()
+      expect(client.getPendingCheckoutAttemptId()).toBe(status === 'claimable' ? 'att_01J9ZK50' : null)
       expect(result.offeringKey).toBe('example_web_sandbox')
       expect(updates).toHaveLength(1)
     }
+  })
+
+  test('claimable with redemptionEligible: true keeps pendingCheckout across resumeCheckout() without repeating checkout.completed', async () => {
+    const attempt = makeAttempt('claimable', { attemptId: 'att_redeem_reload', redemptionEligible: true })
+    const client = createAppActor({
+      publicKey: 'pk_sandbox_123',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async (_, init) => jsonResponse(
+        init?.method === 'POST'
+          ? { attemptId: attempt.attemptId, url: 'https://checkout.stripe.com/pay' }
+          : attempt,
+      ),
+    })
+    const events: CheckoutEvent[] = []
+    client.onCheckoutEvent(event => events.push(event))
+
+    await client.checkout(SAMPLE_PKG)
+    const first = await client.resumeCheckout()
+    expect(first.status).toBe('claimable')
+    expect(client.getPendingCheckoutAttemptId()).toBe(attempt.attemptId)
+
+    const second = await client.resumeCheckout()
+    expect(second.status).toBe('claimable')
+    expect(client.getPendingCheckoutAttemptId()).toBe(attempt.attemptId)
+    expect(events.map(event => event.type)).toEqual(['checkout.started', 'checkout.completed'])
+  })
+
+  test('claimable with redemptionEligible: false and claimable -> claimed transition clear pendingCheckout', async () => {
+    let current = makeAttempt('claimable', { attemptId: 'att_not_eligible', redemptionEligible: false })
+    const client = createAppActor({
+      publicKey: 'pk_sandbox_123',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async (url, init) => {
+        if (init?.method === 'POST') {
+          return jsonResponse({ attemptId: current.attemptId, url: 'https://checkout.stripe.com/pay' })
+        }
+        if (url === '/api/billing/entitlements') {
+          return jsonResponse(makeCustomerInfo())
+        }
+        return jsonResponse(current)
+      },
+    })
+
+    await client.checkout(SAMPLE_PKG)
+    expect((await client.resumeCheckout()).redemptionEligible).toBe(false)
+    expect(client.getPendingCheckoutAttemptId()).toBeNull()
+
+    current = makeAttempt('claimable', { attemptId: 'att_then_claimed', redemptionEligible: true })
+    await client.checkout(SAMPLE_PKG)
+    expect((await client.resumeCheckout()).status).toBe('claimable')
+    expect(client.getPendingCheckoutAttemptId()).toBe('att_then_claimed')
+
+    current = makeAttempt('claimed', { attemptId: 'att_then_claimed', redemptionEligible: false })
+    expect((await client.resumeCheckout()).status).toBe('claimed')
+    expect(client.getPendingCheckoutAttemptId()).toBeNull()
   })
 
   test('enforces incremental [0, 1000, 2000, 4000, 8000] ms sleeps (15000ms cumulative) and returns pending_payment after 5 reads', async () => {

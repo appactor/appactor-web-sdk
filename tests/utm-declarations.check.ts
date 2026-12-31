@@ -9,3 +9,13 @@ for (const file of ['utm.d.ts', 'utm.d.cts']) {
     expect(declarations).not.toContain('./internal/')
   })
 }
+
+for (const file of ['index.d.ts', 'index.d.cts', 'types.d.ts', 'types.d.cts']) {
+  test(`${file} omits removed UTM storage APIs`, async () => {
+    const declarations = await Bun.file(new URL(`../dist/${file}`, import.meta.url)).text()
+    expect(declarations).not.toContain('WebUtmConfig')
+    expect(declarations).not.toContain('captureUtm')
+    expect(declarations).not.toContain('getUtm')
+    expect(declarations).not.toContain('clearUtm')
+  })
+}

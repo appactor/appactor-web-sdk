@@ -40,10 +40,6 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   let seededOfferings = normalized.initialOfferings
 
   const base = {
-    captureUtm: core.utm.capture,
-    getUtm: core.utm.get,
-    clearUtm: core.utm.clear,
-
     onCheckoutEvent(listener: CheckoutEventListener): () => void {
       return core.checkoutEvents.subscribe(listener)
     },

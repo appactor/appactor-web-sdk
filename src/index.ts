@@ -45,6 +45,5 @@ export type {
   WebOffering,
   WebOfferingsResult,
   WebPackage,
-  WebUtmConfig,
   WebUtmParams,
 } from './types.js'

@@ -304,7 +304,9 @@ export async function resumeCheckoutAttempt(
       throw validationError('Checkout attempt ID in response does not match requested attemptId.', requestId)
     }
     if (latest.status !== 'pending_payment') {
-      core.pendingCheckout.clear(id)
+      if (latest.status !== 'claimable' || !latest.redemptionEligible) {
+        core.pendingCheckout.clear(id)
+      }
       let customerInfo: CustomerInfo | undefined
       if (
         latest.status === 'claimed' &&

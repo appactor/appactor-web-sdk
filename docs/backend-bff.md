@@ -92,7 +92,7 @@ Under **Dashboard → App → Stripe policies → Web checkout → Allowed redir
 
 Use the same Web key, environment and `basePath` on the pricing and return pages. Match the environment to the BFF's `APPACTOR_ENV`. The SDK fetches the signed catalog directly from `https://api.appactor.com` by default. Allow that origin in CSP `connect-src` or set `apiBaseUrl` for a catalog proxy. A trusted `initialOfferings` seed covers only the first call. Passing `{ forceRefresh: true }` discards the seed.
 
-This example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or supply `canCollect` to check consent. Use `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
+[Automatic UTM attribution](../README.md#automatic-utm-attribution) is enabled by default and reads `window.location.search` directly at checkout without writing to browser storage or cookies. Set `utm: false` to disable automatic reading. For multi-page flows, extract parameters with `readUtmParams()` and pass them via `opts.utm`, or pass `opts.utm: null` to suppress attribution for a single checkout.
 
 ```ts
 import { createAppActor, hasActiveEntitlement, type WebPackage } from '@appactor/web'
@@ -102,7 +102,6 @@ const appactor = createAppActor({
   environment: 'sandbox',
   session: 'backend',
   basePath: '/api/billing',
-  utm: true,
 })
 
 const unsubscribe = appactor.onCheckoutEvent(event => {
@@ -164,7 +163,7 @@ export async function manageBilling() {
 
 For inline card payments, the SDK polls the BFF status route automatically before invoking any optional `onComplete` callback. Handle `checkout.completed` in the listener above to display confirmed access or enable redemption when `event.status.redemptionEligible` is true. Use `onComplete` only for UI cleanup. For redirect methods such as iDEAL, or when using `'always'`, run `handleCheckoutReturn()` on the return page. See the [handle lifecycle](../README.md#embedded-checkout) for mounting, unmounting and destroying the form.
 
-The SDK tracks the pending ID in this tab. If your server restores the ID separately, call `resumeCheckout(attemptId)`. All statuses except `pending_payment` clear the matching pending ID. Keep the returned `attempt.attemptId` for redemption. The BFF manages the guest cookie, so `storagePersisted` is exclusive to `session: 'guest'`.
+The SDK tracks the pending ID in this tab. If your server restores the ID separately, call `resumeCheckout(attemptId)`. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so reloads and App Store round-trips still resume; terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. Keep the returned `attempt.attemptId` for redemption. The BFF manages the guest cookie, so `storagePersisted` is exclusive to `session: 'guest'`.
 
 A claimed checkout already attempts to refresh customer info. If the refresh fails, `customerInfo` is absent. An explicit BFF 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` during status polling clears the customer snapshot. See [SDK errors](../README.md#error-handling) for the canonical codes.
 
