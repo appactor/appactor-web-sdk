@@ -4,6 +4,7 @@ import { assertStillActive, combineAbortSignals, createAbortedError, isCancelled
 import {
   errorSource,
   extractRequestId,
+  markIfConfirmedNotFound,
   normalizeErrorResponse,
   normalizeThrownError,
 } from './error-utils.js'
@@ -237,6 +238,7 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
         if (err.status === 401 && (code === 'AUTH_REQUIRED' || code === 'INVALID_IDENTITY_TOKEN')) {
           authRequiredResponses.add(err)
         }
+        markIfConfirmedNotFound(err, parsedBody)
         throw err
       }
 
