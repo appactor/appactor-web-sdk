@@ -14,7 +14,6 @@ function extractQueryString(rawSearch: string): string | undefined {
     return query.length > 0 ? query : undefined
   }
   const queryIndex = withoutHash.indexOf('?')
-  // A '?' inside a bare query value (next=pricing?...) is not a path separator.
   const relativePath = withoutHash.startsWith('./') || withoutHash.startsWith('../') ||
     (queryIndex > 0 && !/[=&]/.test(withoutHash.slice(0, queryIndex)))
   if (relativePath || withoutHash.startsWith('/') || SCHEME_PREFIX_RE.test(withoutHash)) {

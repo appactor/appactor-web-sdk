@@ -2,7 +2,6 @@ import type { AppActorErrorShape } from '../types.js'
 
 const CHECKOUT_SECRET = /cs_[\w-]+_secret_[\w-]+|client_?secret(?:["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,}&]+))?/gi
 
-/** Also scrub SDK errors created outside the HTTP transport, before Error captures a stack. */
 export function redactErrorShape(shape: AppActorErrorShape, credential?: string | RegExp): AppActorErrorShape {
   let changed = false
 
@@ -16,7 +15,6 @@ export function redactErrorShape(shape: AppActorErrorShape, credential?: string 
   function visit(value: unknown, depth = 0): unknown {
     if (typeof value === 'string') return clean(value)
     if (value === null || typeof value !== 'object') return value
-    // Bound recursion for malformed or circular third-party error details.
     if (depth >= 32) {
       changed = true
       return '[redacted]'

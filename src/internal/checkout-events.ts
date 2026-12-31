@@ -27,7 +27,6 @@ export function createCheckoutEvents(config: NormalizedConfig) {
       try {
         Promise.resolve(listener(event)).catch(() => {})
       } catch {
-        // Subscriber failures must not interrupt checkout or other subscribers.
       }
     }
   }
@@ -35,7 +34,6 @@ export function createCheckoutEvents(config: NormalizedConfig) {
   return {
     subscribe(listener: CheckoutEventListener): () => void {
       if (destroyed) return () => {}
-      // Each mount owns its registration, even when the same callback is reattached.
       const subscription: CheckoutEventListener = event => listener(event)
       listeners.add(subscription)
       return () => {
@@ -66,7 +64,6 @@ export function createCheckoutEvents(config: NormalizedConfig) {
         mode,
         stripeSessionStatus,
       } = attempt
-      // Keep URLs and free-form response fields out of events.
       const customerInfo = info && eventCustomerInfo(info)
       const status = Object.freeze({
         attemptId,

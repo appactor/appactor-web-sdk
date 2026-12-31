@@ -1,6 +1,6 @@
 {
   "name": "@appactor/web",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "publishConfig": {
     "access": "public"
   },
@@ -24,9 +24,7 @@
   },
   "files": [
     "dist/index.js",
-    "dist/index.js.map",
     "dist/index.cjs",
-    "dist/index.cjs.map",
     "dist/index.d.ts",
     "dist/index.d.cts",
     "dist/client.d.ts",

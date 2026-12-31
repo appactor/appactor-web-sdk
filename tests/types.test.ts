@@ -23,7 +23,6 @@ import {
 } from '../src/index.js'
 
 function checkCompileTimeTypes(pkg: WebPackage) {
-  // Verify overload return-type inference without explicit annotations
   const backend = createAppActor({
     publicKey: 'pk_sandbox_types',
     environment: 'sandbox',
@@ -78,7 +77,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
     expectTypeOf(client.onCheckoutEvent(listener)).toEqualTypeOf<() => void>()
   }
 
-  // Plain fetch wrapper without Bun/Node `.preconnect` properties compiles cleanly
   const _wrappedFetchClient = createAppActor({
     publicKey: 'pk_sandbox_types',
     environment: 'sandbox',
@@ -87,7 +85,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   })
   void _wrappedFetchClient
 
-  // Guest omits personal/entitlement/portal methods and removed UTM storage methods
   // @ts-expect-error captureUtm was removed
   void guest.captureUtm
   // @ts-expect-error getUtm was removed
@@ -108,7 +105,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   // @ts-expect-error guest client does not expose createPortalSession
   void guest.createPortalSession
 
-  // Direct omits createRedemptionLink and requestRedemptionEmail
   if (false as boolean) {
     // @ts-expect-error direct client does not expose createRedemptionLink
     void direct.createRedemptionLink
@@ -123,7 +119,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
     // @ts-expect-error portal has no legacy alias
     void direct.openCustomerPortal
 
-    // Session-discriminated method options
     // @ts-expect-error direct checkout does not accept mode
     void direct.checkout(pkg, { mode: 'guest' })
     // @ts-expect-error guest checkout does not accept mode
@@ -153,7 +148,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   void _backendRedeemOpts
   void _guestRedeemOpts
 
-  // Direct config requires getToken
   // @ts-expect-error direct config requires getToken
   const _missingToken: AppActorClientConfig = {
     publicKey: 'pk_sandbox_types',
@@ -162,7 +156,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   }
   void _missingToken
 
-  // Public AppActorClientConfig rejects signingKeys / signingPublicKey
   const _badSigningKeys: AppActorClientConfig = {
     publicKey: 'pk_sandbox_types',
     environment: 'sandbox',
@@ -181,7 +174,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   }
   void _badSigningPubKey
 
-  // CheckoutOptions accepts customerEmail/locale/utm and rejects offeringKey
   const _badCheckoutOpts: CheckoutOptions = {
     // @ts-expect-error offeringKey is not a valid CheckoutOptions property
     offeringKey: 'override',
@@ -195,7 +187,6 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   }
   void _validCheckoutOpts
 
-  // WebPackage immutable metadata fields
   // @ts-expect-error revision is readonly
   pkg.revision = 'rev_other'
   // @ts-expect-error productType is readonly

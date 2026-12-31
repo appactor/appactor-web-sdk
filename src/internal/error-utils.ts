@@ -113,7 +113,6 @@ function fallbackCodeForStatus(status: number): AppActorErrorCode {
 }
 
 function mapErrorCode(status: number, code: string | undefined): AppActorErrorCode {
-  // authPublicKey() reports bad pk_ credentials as AUTH_ERROR.
   if (status === 401 && code === 'AUTH_ERROR') return 'INVALID_API_KEY'
   if (code === 'REQUEST_TIMEOUT') return 'NETWORK_ERROR'
   return isErrorCode(code) ? code : fallbackCodeForStatus(status)

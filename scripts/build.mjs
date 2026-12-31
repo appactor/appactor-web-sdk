@@ -1,13 +1,13 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 const entry = resolve('src/index.ts')
 const distDir = resolve('dist')
 
 const targets = [
-  { format: 'esm', file: 'index.js', map: 'index.js.map' },
-  { format: 'cjs', file: 'index.cjs', map: 'index.cjs.map' },
+  { format: 'esm', file: 'index.js' },
+  { format: 'cjs', file: 'index.cjs' },
 ]
 
 // Bun 1.3.11 drops barrel re-exports when the entrypoint itself sits under
@@ -29,7 +29,7 @@ try {
       target: 'browser',
       format: target.format,
       minify: true,
-      sourcemap: 'linked',
+      sourcemap: 'none',
     })
     if (!result.success) {
       for (const log of result.logs) {
@@ -39,22 +39,12 @@ try {
     }
 
     const builtFile = join(outdir, target.file)
-    const builtMap = join(outdir, target.map)
     const size = statSync(builtFile).size
     if (size < 100) {
       console.error(`Build output ${target.file} unexpectedly small (${size} bytes).`)
       process.exit(1)
     }
     copyFileSync(builtFile, join(distDir, target.file))
-    const map = JSON.parse(readFileSync(builtMap, 'utf8'))
-    if (Array.isArray(map.sources)) {
-      map.sources = map.sources.map((source) =>
-        typeof source === 'string'
-          ? relative(distDir, resolve(outdir, source)).replace(/\\/g, '/')
-          : source,
-      )
-    }
-    writeFileSync(join(distDir, target.map), JSON.stringify(map), 'utf8')
   }
 } finally {
   rmSync(tempDir, { recursive: true, force: true })

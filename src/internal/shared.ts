@@ -16,7 +16,6 @@ export function monotonicMs(): number {
   return Date.now()
 }
 
-// Match credentials literally and email addresses case-insensitively.
 export function redactSecretFromError(err: unknown, secret: string): unknown {
   if (!isAppActorError(err)) return err
   return redactError(err, secret)
@@ -30,7 +29,6 @@ export function redactEmailFromError(err: unknown, email: string): unknown {
 
 function redactError(err: AppActorError, pattern: string | RegExp): AppActorError {
   const safe = redactErrorShape(err, pattern)
-  // A fetch error's cause may contain the original request, even when the message is safe.
   if (safe === err && !('cause' in err)) return err
   return new AppActorError(safe)
 }
@@ -54,7 +52,6 @@ export function isAbortError(err: unknown): boolean {
 
 type RequestContext = Pick<ClientCore, 'isDestroyed' | 'getEpoch'>
 
-// Catalog requests are independent of the customer's session and omit the epoch.
 export function isCancelled(core: RequestContext, epoch?: number, signal?: AbortSignal): boolean {
   return core.isDestroyed() || (epoch !== undefined && epoch !== core.getEpoch()) || !!signal?.aborted
 }

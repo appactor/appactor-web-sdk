@@ -91,7 +91,6 @@ export interface ClientCore {
   destroy(): void
 }
 
-// Per-instance runtime core; all mutable state stays inside the factory closure.
 export function createClientCore(config: NormalizedConfig): ClientCore {
   let epoch = 0
   let destroyed = false
@@ -103,7 +102,6 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
   let customerInfo: CustomerInfo | null = config.initialCustomerInfo
     ? createCustomerInfoSnapshot(config.initialCustomerInfo)
     : null
-  // Backend cookies can change independently of the guest session and catalog.
   let backendAccountRevision = 0
   let backendAccountId = config.session === 'backend' ? customerInfo?.appUserId : undefined
   const activeControllers = new Set<AbortController>()
@@ -128,7 +126,6 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       try {
         listener(snapshot)
       } catch {
-        // Isolate subscriber errors so remaining listeners and callers proceed.
       }
     }
   }
@@ -137,7 +134,6 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     backendAccountRevision += 1
     backendAccountId = undefined
     core.pendingCheckout.clearAccount()
-    // Let the failing setup reject ready with its own server error and clean itself up.
     abortControllers(accountCheckoutControllers, failingCheckout)
   }
 
@@ -166,7 +162,6 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     },
 
     assertBackendAccount(revision, data, requestId) {
-      // The BFF may supply the authenticated owner before the first customer snapshot.
       const owner = isPlainObject(data) && typeof data.appUserId === 'string' ? data.appUserId : undefined
       if (revision !== backendAccountRevision ||
           (owner !== undefined && backendAccountId !== undefined && owner !== backendAccountId)) {
@@ -316,7 +311,6 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     },
 
     trackCheckoutController(controller, mode): () => void {
-      // Guests follow the client lifetime, independent of backend account changes.
       if (mode === 'guest') return core.trackAbortController(controller)
       accountCheckoutControllers.add(controller)
       return () => {

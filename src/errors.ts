@@ -45,7 +45,7 @@ export class AppActorError extends Error implements AppActorErrorShape {
   }
 }
 
-/** Type guard matching `AppActorError` instances across realms via a non-enumerable symbol brand. */
+/** Type guard matching `AppActorError` instances across realms. */
 export function isAppActorError(value: unknown): value is AppActorError {
   return (
     value instanceof AppActorError ||

@@ -121,7 +121,6 @@ export async function sendSignedBillingRequest(
   }
 
   const ok = raw.status >= 200 && raw.status < 300
-  // The API omits signatures on 401. If signature headers are present, verify them.
   const unsigned401 = raw.status === 401 && !hasSignatureHeaders
   const shouldVerify = ok || (!unsigned401 && (isJsonResponse(raw.headers) || hasSignatureHeaders))
   if (shouldVerify) {
@@ -192,8 +191,6 @@ export async function sendSignedBillingRequest(
     if (raw.status === 401) {
       const source = errorSource(body)
       const code = source?.code
-      // Only explicit auth diagnostics may prompt a token refresh. Never take
-      // retry policy, customer data or arbitrary details from an unsigned 401.
       if (typeof code !== 'string' || !BILLING_AUTH_CODES.has(code)) {
         const fallback = authRequiredError('Authentication is required.', raw.requestId, 401)
         throw redactSecretFromError(fallback, credential ?? '')
@@ -215,7 +212,6 @@ export async function sendSignedBillingRequest(
     throw err
   }
 
-  // Successful responses have already passed strict UTF-8 and signature verification.
   const parsed = safeParseJson(new TextDecoder().decode(raw.bytes))
   const parsedBody = parsed.ok ? parsed.value : undefined
   const requestId = extractRequestId(raw.headers, parsedBody)

@@ -257,7 +257,6 @@ async function forwardUpstream(
   if (retryAfter !== null) responseHeaders.set('Retry-After', retryAfter)
   const mediaType = upstream.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
   const payload = mediaType === 'application/json' ? await upstream.json().catch(() => null) : null
-  // The BFF supplies the upstream credential. Its rejection is a service error.
   if (upstream.status === 401) {
     return json(
       {
@@ -344,7 +343,6 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
     return errorResponse('VALIDATION_ERROR', 'Invalid checkout UI options.', 400)
   }
 
-  // Consume `mode` locally — never forward it to /v1/web/checkout/sessions (strict schema rejects unknown keys).
   let identity: { appUserId: string } | { guestSessionHash: string }
   let setCookie: string | undefined
   if (mode === 'account') {

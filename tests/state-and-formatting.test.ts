@@ -151,7 +151,6 @@ describe('seed deep-cloning and structural validation', () => {
       initialOfferings: sharedSeed,
     })
 
-    // Mutate caller seed after createAppActor()
     // @ts-expect-error simulate a JavaScript caller mutating the seed
     sharedSeed.currentOffering!.packages[0].entitlementKeys.push('mutated_after_create')
     // @ts-expect-error package fields are readonly
@@ -161,7 +160,6 @@ describe('seed deep-cloning and structural validation', () => {
     expect(resA.currentOffering?.packages[0].entitlementKeys).toEqual(['premium'])
     expect(resA.offerings[0].packages[0].displayName).toBe('Yearly')
 
-    // Mutate returned snapshot from clientA
     // @ts-expect-error entitlement keys are readonly
     resA.currentOffering!.packages[0].entitlementKeys.push('mutated_after_get')
     const resB = await clientB.getOfferings()

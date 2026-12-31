@@ -231,7 +231,6 @@ describe('AbortSignal, epoch cancellation, and destroy()', () => {
       csrf: true,
     })
 
-    // Ensure fetch started before destroying
     await Promise.resolve()
     core.destroy()
 
@@ -242,7 +241,6 @@ describe('AbortSignal, epoch cancellation, and destroy()', () => {
     expect(captured.csrf).toBe('1')
     expect(captured.aborted).toBe(true)
 
-    // Even if a stale response resolves late, commitCustomerInfo drops it
     resolveFetch?.(new Response(JSON.stringify(makeCustomerInfo()), { status: 200 }))
     expect(core.commitCustomerInfo(makeCustomerInfo(), requestEpoch, core.nextCustomerInfoSeq())).toBe(false)
     expect(core.getCustomerInfoSnapshot()).toBeNull()
@@ -422,7 +420,6 @@ describe('error normalization', () => {
     expect(netErr.cause).toBe(causeErr)
     expect(Object.keys(netErr)).not.toContain('cause')
 
-    // Cross-realm brand check keeps toJSON() and Object.keys() clean
     const brand = Symbol.for('appactor.web.AppActorError')
     const fakeCrossRealm = Object.defineProperty(new Error('cross-realm'), brand, { value: true })
     expect(fakeCrossRealm instanceof AppActorError).toBe(false)

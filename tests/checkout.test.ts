@@ -205,7 +205,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
       fetch: mockFetch,
     })
 
-    // 1. checkout() with auto-generated idempotency key and overrides
     const started1 = await client.checkout(SAMPLE_PKG)
     expect(started1).toEqual({
       attemptId: 'att_01',
@@ -225,7 +224,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
       revision: 'rev_01J9ZK4A7B8C9D0E1F2G3H4J5K',
     })
 
-    // 2. checkout() always uses pkg.offeringKey and forwards optional mode, customerEmail, locale, utm, and idempotencyKey
     await client.checkout(SAMPLE_PKG, {
       mode: 'guest',
       idempotencyKey: 'idem_custom_123',
@@ -244,7 +242,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
       utm: { source: 'newsletter', medium: 'email', content: 'hero' },
     })
 
-    // 2b. Empty UTM values omit the utm key completely; >200 char UTM values reject locally
     await client.checkout(SAMPLE_PKG, {
       utm: { source: '   ', medium: '' },
     })
@@ -256,7 +253,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
       client.checkout(SAMPLE_PKG, { utm: { unknownKey: 'val' } as Record<string, string> }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', retryable: false })
 
-    // 3. createRedemptionLink() URL-encodes attemptId, sends regenerate flag, returns only url
     const link1 = await client.createRedemptionLink('att_01:x')
     expect(link1).toEqual({ url: 'https://example.com/redeem#token=abc123' })
     expect(seen[3].url).toBe('/api/billing/checkout/att_01%3Ax/redemption-link')
@@ -268,7 +264,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     await client.createRedemptionLink('att_01:x', { regenerate: true })
     expect(JSON.parse(seen[4].body!)).toEqual({ regenerate: true })
 
-    // 4. getCustomerInfo() and listeners share the committed snapshot
     const events: Array<CustomerInfo | null> = []
     client.onCustomerInfoChanged((info) => events.push(info))
     const info = await client.getCustomerInfo()
@@ -283,7 +278,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     expect(client.getCustomerInfoSnapshot()?.entitlements[0].isActive).toBe(true)
     expect(events).toHaveLength(1)
 
-    // 5. createPortalSession() with and without subscriptionId
     const portal1 = await client.createPortalSession()
     expect(portal1).toEqual({ url: 'https://billing.stripe.com/p/session/test_123' })
     expect(seen[6].url).toBe('/api/billing/portal')
@@ -416,7 +410,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     expect(mismatchClient.getCustomerInfoSnapshot()).toBeNull()
     expect(emitted).toHaveLength(0)
 
-    // Epoch change mid-flight rejects with ABORTED and leaves snapshot untouched
     let resolveFetch!: (res: Response) => void
     const core = createClientCore(
       validateConfig({
@@ -529,7 +522,6 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     const reqNewer = client.getCustomerInfo()
     expect(resolvers).toHaveLength(3)
 
-    // reqAuthFail resolves with 401 AUTH_REQUIRED -> clears snapshot and notifies listeners with null
     resolvers[1](
       jsonResponse(
         {
@@ -546,14 +538,12 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(emitted).toEqual([null])
 
-    // Older overlapping 200 OK must NOT restore stale customerInfo
     resolvers[0](jsonResponse(makeCustomerInfo({ fetchedAt: '2026-12-27T21:14:00.000Z' })))
     await expect(reqOlder).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
     expect(emitted).toEqual([null])
 
-    // Newer overlapping 200 OK (seq > clearSeq) commits normally and notifies listeners
     const fresh = makeCustomerInfo({ fetchedAt: '2026-12-27T21:20:00.000Z' })
     resolvers[2](jsonResponse(fresh))
     expect(await reqNewer).toEqual(fresh)
@@ -1174,12 +1164,10 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
       })
 
       const pollPromise = client.resumeCheckout('att_vis')
-      // Still hidden at t=0: zero requests issued, waiting on visibilitychange
       await Promise.resolve()
       expect(calls).toBe(0)
       expect(fakeDoc.listenerCount()).toBe(1)
 
-      // Tab becomes visible -> GET #1 runs immediately, schedules 1000ms wait
       fakeDoc.setHidden(false)
       for (let i = 0; i < 12 && scheduled.length === 0; i += 1) {
         await Promise.resolve()
@@ -1188,12 +1176,10 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
       expect(scheduled).toHaveLength(1)
       expect(scheduled[0].ms).toBe(1000)
 
-      // Tab hides after 400ms -> timer cleared, remaining = 600ms
       fakeNow = 10_400
       fakeDoc.setHidden(true)
       expect(scheduled[0].cleared).toBe(true)
 
-      // Tab becomes visible again -> resumes with remaining 600ms
       fakeNow = 15_000
       fakeDoc.setHidden(false)
       expect(scheduled).toHaveLength(2)
@@ -1239,7 +1225,6 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
     }) as typeof clearTimeout)
 
     try {
-      // 1. destroy() during sleeping wait
       let callsA = 0
       const clientA = createAppActor({
         publicKey: 'pk_sandbox_123',
@@ -1264,7 +1249,6 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
       expect(cleared).toBe(true)
       expect(fakeDoc.listenerCount()).toBe(0)
 
-      // 2. AbortSignal while paused on document.hidden
       fakeDoc.setHidden(true)
       let callsB = 0
       const controller = new AbortController()
@@ -1472,7 +1456,6 @@ describe('canonical error passthrough', () => {
 
 describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and stripeSessionStatus', () => {
   test('skips /entitlements on claimed backend guest checkouts via storedMode or server mode, and avoids 401 snapshot wipe', async () => {
-    // 1. storedMode === 'guest' with server omitting `mode`
     const urls1: string[] = []
     const client1 = createAppActor({
       publicKey: 'pk_guest_skip_1',
@@ -1494,7 +1477,6 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
     expect(urls1).toEqual(['/api/billing/checkout', '/api/billing/checkout/att_guest_stored'])
     expect(client1.getPendingCheckoutAttemptId()).toBeNull()
 
-    // 2. storedMode undefined (explicit attemptId) with server returning mode: 'guest'
     const urls2: string[] = []
     const client2 = createAppActor({
       publicKey: 'pk_guest_skip_2',
@@ -1518,7 +1500,6 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
     expect(res2.customerInfo).toBeUndefined()
     expect(urls2).toEqual(['/api/billing/checkout/att_guest_server'])
 
-    // 3. storedMode === 'guest' receiving 401 AUTH_REQUIRED preserves cached account CustomerInfo
     const initial = makeCustomerInfo()
     const client3 = createAppActor({
       publicKey: 'pk_guest_401_keep',
@@ -1554,14 +1535,12 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
     await client.checkout(SAMPLE_PKG)
     expect(client.getPendingCheckoutAttemptId()).toBe('att_stored_1')
 
-    // Explicit foreign ID returning 404 must NOT clear stored pending ID
     await expect(client.resumeCheckout('att_foreign_404')).rejects.toMatchObject({
       code: 'NOT_FOUND',
       status: 404,
     })
     expect(client.getPendingCheckoutAttemptId()).toBe('att_stored_1')
 
-    // Matching stored ID returning 404 MUST clear pending ID
     await expect(client.resumeCheckout()).rejects.toMatchObject({
       code: 'NOT_FOUND',
       status: 404,
@@ -1598,14 +1577,12 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
     await client.checkout(SAMPLE_PKG)
     expect(client.getPendingCheckoutAttemptId()).toBe('att_proxy_guard')
 
-    // (b) Proxy/CDN HTML 404 without JSON body must NOT clear pendingCheckout
     await expect(client.resumeCheckout()).rejects.toMatchObject({
       code: 'NOT_FOUND',
       status: 404,
     })
     expect(client.getPendingCheckoutAttemptId()).toBe('att_proxy_guard')
 
-    // Codeless JSON 404 must NOT clear pendingCheckout
     responseMode = 'codeless-json'
     await expect(client.resumeCheckout()).rejects.toMatchObject({
       code: 'NOT_FOUND',
@@ -1613,7 +1590,6 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
     })
     expect(client.getPendingCheckoutAttemptId()).toBe('att_proxy_guard')
 
-    // (a) Structured server JSON 404 NOT_FOUND clears matching pendingCheckout
     responseMode = 'json-not-found'
     await expect(client.resumeCheckout()).rejects.toMatchObject({
       code: 'NOT_FOUND',
@@ -1659,7 +1635,6 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
 
       clientA.destroy()
       clientA.clearPendingCheckout()
-      // Destroyed clientA must not wipe active clientB's tab storage
       expect(clientB.getPendingCheckoutAttemptId()).toBe('att_clear_1')
       clientB.destroy()
     } finally {
@@ -1714,7 +1689,6 @@ describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and s
         }
       }
 
-      // Unknown/unrecognized values (including legacy Stripe mode strings) are safely omitted
       const unknownEvents: CheckoutEvent[] = []
       const unknownClient = createAppActor({
         publicKey: 'pk_sss_unknown',

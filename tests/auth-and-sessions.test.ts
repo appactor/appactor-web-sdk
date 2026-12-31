@@ -487,14 +487,12 @@ describe('catalog epoch decoupling and clearDirectSessionState', () => {
       }) as typeof fetch,
     })
 
-    // 1. Signed-out direct getCustomerInfo() alongside in-flight getOfferings()
     const offerings1 = client.getOfferings()
     await catalogStarted.promise
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     catalogGate.resolve(await signedCatalogJson(kp))
     await expect(offerings1).resolves.toMatchObject({ environment: 'sandbox' })
 
-    // 2. Account switch (advances auth epoch) still lets in-flight getOfferings() complete
     currentToken = jwtA
     await client.getCustomerInfo()
     catalogGate = deferred<Response>()
@@ -506,7 +504,6 @@ describe('catalog epoch decoupling and clearDirectSessionState', () => {
     catalogGate.resolve(await signedCatalogJson(kp))
     await expect(offerings2).resolves.toMatchObject({ environment: 'sandbox' })
 
-    // 3. destroy() aborts in-flight getOfferings()
     catalogGate = deferred<Response>()
     catalogStarted = deferred<void>()
     const offerings3 = client.getOfferings()
@@ -552,12 +549,10 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     client.onCustomerInfoChanged((info) => {
       if (info === null && !listenerTriggered) {
         listenerTriggered = true
-        // Trigger a new auth-scoped SDK call synchronously inside the clear listener
         triggered = client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' })
       }
     })
 
-    // Trigger account switch (jwtA -> jwtB): clear listener runs on NEW epoch and must not abort!
     currentToken = jwtB
     const infoB = await client.getCustomerInfo()
     expect(infoB.accessStatus).toBe('active')
@@ -565,7 +560,6 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     expect(triggered).not.toBeNull()
     await expect(triggered!).resolves.toEqual({ url: 'https://billing.stripe.com/p/session/switch' })
 
-    // Re-check with real portal response via logout (getToken -> null)
     let portalTriggered: Promise<{ url: string }> | null = null
     let logoutRan = false
     const client2 = createInternalAppActor({
@@ -591,7 +585,6 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     client2.onCustomerInfoChanged((info) => {
       if (info === null && !logoutRan) {
         logoutRan = true
-        // Restore user B inside listener and issue a billing call on the newly cleared session
         currentToken = jwtB
         portalTriggered = client2.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' })
       }
@@ -628,7 +621,6 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
         getTokenCalls += 1
         if (mode === 'seed_a') return jwtA
         if (mode === 'a_401_then_null') {
-          // Return jwtA initially (401), then null on forced refresh.
           return ctx?.forceRefresh ? null : jwtA
         }
         if (mode === 'slow_a') return slowA.promise
@@ -646,22 +638,18 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
       }) as typeof fetch,
     })
 
-    // Seed session for user A
     await client.getCustomerInfo()
     expect(getTokenCalls).toBe(1)
 
-    // Hold a 401 request in flight while starting a concurrent token fetch.
     mode = 'a_401_then_null'
     const clearing401 = client.getCustomerInfo()
     await fetch401Started.promise
     expect(getTokenCalls).toBe(2)
 
-    // Pending token call for user A before session reset.
     mode = 'slow_a'
     const slowCallA = client.getCustomerInfo()
     expect(getTokenCalls).toBe(3)
 
-    // Trigger the 401 refresh failure and confirm both callers settle cleanly.
     mode = 'a_401_then_null'
     fetch401Gate.resolve()
     const [err1, err2] = await Promise.all([
@@ -672,12 +660,10 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     expect(err2).toMatchObject({ code: 'ABORTED', requestId: null })
     expect(getTokenCalls).toBe(4)
 
-    // User B must not reuse user A's pending token request.
     mode = 'slow_b'
     const callB1 = client.getCustomerInfo()
     expect(getTokenCalls).toBe(5)
 
-    // Settling user A's request must not affect user B.
     slowA.resolve(jwtA)
     await Promise.resolve()
 
@@ -689,7 +675,6 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     expect(infoB2.accessStatus).toBe('active')
     expect(seenAuth.slice(-2)).toEqual([`Bearer ${jwtB}`, `Bearer ${jwtB}`])
 
-    // Caller abort on one waiter does not abort the sibling sharing the same slot
     const slowShared = deferred<string | null>()
     let sharedCalls = 0
     const client2 = createInternalAppActor({
@@ -718,7 +703,6 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
     await expect(waiter2).resolves.toMatchObject({ accessStatus: 'active' })
     await expect(waiter3).resolves.toMatchObject({ accessStatus: 'active' })
 
-    // Cancelling the sole waiter on a stalled getToken() clears the slot so next call refreshes cleanly
     const stalled = deferred<string | null>()
     const fresh = deferred<string | null>()
     let soleCalls = 0

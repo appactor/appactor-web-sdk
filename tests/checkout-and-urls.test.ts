@@ -269,7 +269,6 @@ describe('resumeCheckout() retry, customerInfo refresh, event re-entrancy & wait
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toEqual([info])
 
-    // Refresh failure is swallowed cleanly
     const failingRefreshClient = createAppActor({
       publicKey: 'pk_sandbox_123',
       environment: 'sandbox',
@@ -339,7 +338,6 @@ describe('resumeCheckout() retry, customerInfo refresh, event re-entrancy & wait
     const realClearTimeout = globalThis.clearTimeout
 
     try {
-      // Minimal hidden document shim without addEventListener must not hang
       Object.defineProperty(globalThis, 'document', {
         configurable: true,
         writable: true,
@@ -364,7 +362,6 @@ describe('resumeCheckout() retry, customerInfo refresh, event re-entrancy & wait
         timer.restore()
       }
 
-      // Backwards wall-clock jump (without performance.now) must not inflate remaining delay
       const listeners = new Set<() => void>()
       let hidden = false
       let fakeNow = 50_000
@@ -422,7 +419,6 @@ describe('resumeCheckout() retry, customerInfo refresh, event re-entrancy & wait
         }
         expect(scheduled[0].ms).toBe(1000)
 
-        // Jump backwards by 10 seconds before hiding
         fakeNow = 40_000
         hidden = true
         for (const fn of Array.from(listeners)) fn()

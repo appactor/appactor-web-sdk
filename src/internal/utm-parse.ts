@@ -9,7 +9,6 @@ function truncateUtf16Safe(value: string, maxLength: number): string {
   return value.slice(0, last >= 0xd800 && last <= 0xdbff ? maxLength - 1 : maxLength)
 }
 
-/** Normalize URL values, keeping the first usable occurrence of each key. */
 export function collectUtmParams(values: (key: keyof WebUtmParams) => unknown[]): WebUtmParams | undefined {
   const out: Partial<Record<keyof WebUtmParams, string>> = {}
   let found = false

@@ -39,7 +39,6 @@ async function loadStripe(nonce?: string): Promise<StripeFactory> {
     script.remove()
     throw error
   } finally {
-    // Share only in-flight loads. A successful script installs window.Stripe.
     loading = undefined
     script.onload = script.onerror = null
   }

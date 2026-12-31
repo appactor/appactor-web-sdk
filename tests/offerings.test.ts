@@ -288,16 +288,13 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     expect(pkgs[0].productType).toBe('subscription')
     expect(pkgs[0].trialPeriodDays).toBe(7)
     expect(pkgs[0].allowPromotionCodes).toBe(true)
-    // non_consumable never exposes trialPeriodDays
     expect(pkgs[1].productType).toBe('non_consumable')
     expect(pkgs[1].trialPeriodDays).toBeNull()
     expect(pkgs[1].allowPromotionCodes).toBe(false)
-    // Cached catalog entries missing optional fields default safely
     expect(pkgs[2].productType).toBe('subscription')
     expect(pkgs[2].trialPeriodDays).toBeNull()
     expect(pkgs[2].allowPromotionCodes).toBe(false)
 
-    // Without X-AppActor-Key-Id, using signingPublicKey fallback + strong ETag
     const strongTag = `"${nodeSha256Hex(JSON.stringify(makeOfferingsEnvelope('sandbox')))}"`
     const clientWithoutKeyId = createInternalAppActor({
       publicKey: apiKey,
@@ -317,7 +314,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     const resultB = await clientWithoutKeyId.getOfferings()
     expect(resultB.currentOffering?.lookupKey).toBe('example_web_sandbox')
 
-    // Also verifies X-AppActor-Key-Id derived automatically when only signingPublicKey is supplied
     const clientDerivedKeyId = createInternalAppActor({
       publicKey: apiKey,
       environment: 'sandbox',
@@ -349,12 +345,10 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     )
     expect(await verifyEd25519Fallback(sig2, new Uint8Array([0x72]), pub2)).toBe(true)
 
-    // Flipped signature bit
     const badSig = sig2.slice()
     badSig[10] ^= 0x01
     expect(await verifyEd25519Fallback(badSig, new Uint8Array([0x72]), pub2)).toBe(false)
 
-    // Malleable S = S + L (S >= L must be rejected)
     const malleableSig = sig1.slice()
     const L = (1n << 252n) + 27742317777372353535851937790883648493n
     let s = 0n
@@ -442,7 +436,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
         fetch: (async () => resFactory()) as unknown as typeof fetch,
       })
 
-    // 1. Tampered JSON body (raw bytes changed)
     await expectSignatureInvalid(
       makeClient(() => {
         const res = makeSignedCatalogResponse({ apiKey, keyPair: kp, includeKeyId: true })
@@ -452,7 +445,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'body_sha_mismatch',
     )
 
-    // 2. Bad Ed25519 signature (valid body SHA and ETag, signature flipped)
     await expectSignatureInvalid(
       makeClient(() => {
         const body = JSON.stringify(makeOfferingsEnvelope('sandbox'))
@@ -470,7 +462,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'ed25519_mismatch',
     )
 
-    // 3. Missing signature headers
     for (const omitted of [
       'X-AppActor-Signature-Mode',
       'X-AppActor-Signature',
@@ -487,7 +478,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       )
     }
 
-    // 4. Expired signature (expires < now)
     await expectSignatureInvalid(
       makeClient(() =>
         makeSignedCatalogResponse({
@@ -501,7 +491,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'timestamp_out_of_range',
     )
 
-    // 5. Future signedAt beyond 300s drift
     await expectSignatureInvalid(
       makeClient(() =>
         makeSignedCatalogResponse({
@@ -515,7 +504,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'timestamp_out_of_range',
     )
 
-    // 6. Signature lifetime > 86400s
     await expectSignatureInvalid(
       makeClient(() =>
         makeSignedCatalogResponse({
@@ -529,7 +517,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'timestamp_invalid',
     )
 
-    // 7. Unknown X-AppActor-Key-Id (must NOT fall back to signingPublicKey)
     await expectSignatureInvalid(
       makeClient(() =>
         makeSignedCatalogResponse({
@@ -541,7 +528,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'key_id_unknown',
     )
 
-    // 8. Malformed X-AppActor-Key-Id (empty string / uppercase / short)
     for (const badId of ['', 'ABCDEF0123456789', 'short']) {
       await expectSignatureInvalid(
         makeClient(() =>
@@ -551,7 +537,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       )
     }
 
-    // 9. ETag mismatch (lowercase w/ is invalid per RFC 7232)
     await expectSignatureInvalid(
       makeClient(() => {
         const body = JSON.stringify(makeOfferingsEnvelope('sandbox'))
@@ -566,7 +551,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'etag_mismatch',
     )
 
-    // 10. Default pinned AppActor v1 key rejects signature from rogue keypair
     await expectSignatureInvalid(
       makeClient(
         () => makeSignedCatalogResponse({ apiKey, keyPair: rogueKp, includeKeyId: false }),
@@ -575,7 +559,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       'ed25519_mismatch',
     )
 
-    // 11. signingKeys without signingPublicKey rejects unsigned keyId-less response
     const keyringOnlyClient = createInternalAppActor({
       publicKey: apiKey,
       environment: 'sandbox',
@@ -617,7 +600,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
       requestId: 'req_missing_off',
     })
 
-    // One-shot initialOfferings returns seed on first call, refreshes via signed API on second
     const seed: WebOfferingsResult = {
       environment: 'sandbox',
       currentOffering: null,
@@ -642,7 +624,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     expect(fetchCalls).toBe(1)
     expect(refreshed.currentOffering?.lookupKey).toBe('example_web_sandbox')
 
-    // initialOfferings snapshot gets metadata defaults without mutating caller object
     const preUpgradePkg = {
       offeringKey: 'legacy_off',
       lookupKey: 'monthly',
@@ -682,7 +663,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     expect('trialPeriodDays' in preUpgradePkg).toBe(false)
     expect('allowPromotionCodes' in preUpgradePkg).toBe(false)
 
-    // forceRefresh: true bypasses and clears initialOfferings immediately
     let forcedFetchCalls = 0
     const forceClient = createInternalAppActor({
       publicKey: apiKey,
@@ -703,7 +683,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     expect(forcedFetchCalls).toBe(2)
     expect(afterForce.currentOffering?.lookupKey).toBe('example_web_sandbox')
 
-    // Abort mid-fetch rejects with ABORTED
     const abortClient = createAppActor({
       publicKey: apiKey,
       environment: 'sandbox',
@@ -721,7 +700,6 @@ describe('getOfferings() + catalog-v1 Ed25519 verification', () => {
     abortClient.destroy()
     await expect(pending).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
 
-    // Cancellation during signature verification takes precedence over SIGNATURE_INVALID
     const controller = new AbortController()
     const subtle = globalThis.crypto.subtle
     const verifySpy = spyOn(subtle, 'verify').mockImplementation(async () => {

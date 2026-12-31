@@ -27,7 +27,6 @@ import {
   validationError,
 } from './validation.js'
 
-// Elapsed checkpoints: 0s, 1s, 3s, 7s, 15s
 const CHECKOUT_POLL_DELAYS_MS = [0, 1000, 2000, 4000, 8000] as const
 const MAX_TRANSIENT_RETRY_DELAY_MS = CHECKOUT_POLL_DELAYS_MS[CHECKOUT_POLL_DELAYS_MS.length - 1]
 const VALID_ATTEMPT_STATUSES = new Set<string>([
@@ -293,7 +292,6 @@ export async function resumeCheckoutAttempt(
           path: `${prefix}/${encodedId}?environment=${encodeURIComponent(env)}`,
           method: 'GET',
           signal: opts?.signal,
-          // Never send an implicitly selected ID under a newly acquired identity.
           ...(implicit || i > 0 ? { expectedEpoch: pollEpoch } : {}),
           onAttemptStart(attemptEpoch) {
             if (i === 0) {
@@ -366,7 +364,6 @@ export async function resumeCheckoutAttempt(
           combined.cleanup()
         }
       }
-      // Preserve the confirmed status, but never attach another account's snapshot.
       if (isCancelled(core, pollEpoch, opts?.signal) || accountChanged()) return latest
       core.checkoutEvents.status(latest, customerInfo)
       return customerInfo ? { ...latest, customerInfo } : latest

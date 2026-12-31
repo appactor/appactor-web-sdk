@@ -359,7 +359,7 @@ bun run verify
 
 ## Versioning
 
-Releases follow strict `0.0.z` versioning. Each release increments the patch by one (`0.0.8`, `0.0.9`, ...). Minor and major version numbers remain `0`.
+Releases follow strict `0.0.z` versioning. Each release increments the patch by one (`0.0.9`, `0.0.10`, ...). Minor and major version numbers remain `0`.
 
 ## License
 

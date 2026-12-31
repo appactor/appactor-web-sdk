@@ -2,7 +2,6 @@ import type { NormalizedConfig } from '../config.js'
 
 export function getSessionStorageSafe(): Storage | null {
   try {
-    // Some SSR runtimes expose process-wide storage.
     if (typeof globalThis.window === 'undefined' || typeof globalThis.document === 'undefined') {
       return null
     }
@@ -15,7 +14,6 @@ export function getSessionStorageSafe(): Storage | null {
   return null
 }
 
-// Synchronous FNV-1a for storage namespacing so a fresh client can read the ID immediately.
 function scopeHash(scope: string): string {
   let hash = 0xcbf29ce484222325n
   for (const byte of new TextEncoder().encode(scope)) {
@@ -45,7 +43,6 @@ export function createCheckoutHistory(config: NormalizedConfig) {
       if (seen.has(entry)) return false
       seen.add(entry)
 
-      // Re-read on each new ID so concurrent clients in this tab share the same history.
       const key = `appactor:${state}:${scope}`
       const storage = getSessionStorageSafe()
       if (!storage) return true
@@ -54,13 +51,11 @@ export function createCheckoutHistory(config: NormalizedConfig) {
         const parsed: unknown = JSON.parse(storage.getItem(key) ?? '[]')
         if (Array.isArray(parsed)) recent = parsed.slice(-HISTORY_LIMIT).filter(isPendingAttemptId)
       } catch {
-        // Replace a corrupt entry on the next successful write.
       }
       if (recent.includes(attemptId)) return false
       try {
         storage.setItem(key, JSON.stringify([...recent, attemptId].slice(-HISTORY_LIMIT)))
       } catch {
-        // In-memory deduplication remains active when storage is blocked or full.
       }
       return true
     },
@@ -77,7 +72,6 @@ export function createPendingCheckout(config: NormalizedConfig) {
   let memoryOnly = false
 
   function decode(value: string | null): Entry | null {
-    // Older backend entries contain just the ID and default to account ownership.
     if (value === null) return null
     if (config.session === 'backend' && value.includes(':')) {
       const separator = value.indexOf(':')
@@ -94,13 +88,11 @@ export function createPendingCheckout(config: NormalizedConfig) {
       const storage = getSessionStorageSafe()
       if (storage) memory = decode(storage.getItem(key))
     } catch {
-      // Keep the most recent ID if access was revoked.
     }
     return memory
   }
 
   function clearMatching(matches: (entry: Entry | null) => boolean) {
-    // A memory-only checkout may shadow a different persisted checkout after a failed write.
     const clearMemory = matches(read())
     if (clearMemory) {
       memory = null
@@ -128,7 +120,6 @@ export function createPendingCheckout(config: NormalizedConfig) {
       try {
         const storage = getSessionStorageSafe()
         storage?.setItem(key, value)
-        // A failed write must not let an older persisted ID override this checkout.
         memoryOnly = storage?.getItem(key) !== value
       } catch {
       }
@@ -140,7 +131,6 @@ export function createPendingCheckout(config: NormalizedConfig) {
       clearMatching(entry => entry?.mode !== 'guest')
     },
     destroy() {
-      // A remount or redirect must still be able to recover the tab's checkout.
       memory = null
       memoryOnly = true
     },

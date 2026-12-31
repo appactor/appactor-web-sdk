@@ -1,7 +1,7 @@
 import { AppActorError } from './errors.js'
 import type { WebPackage } from './types.js'
 
-/** Formats a package's `amountMicros` and ISO `currency` code using `Intl.NumberFormat`. */
+/** Formats a package's `amountMicros` and ISO `currency` code for the requested locale. */
 export function formatPackagePrice(
   pkg: Pick<WebPackage, 'amountMicros' | 'currency'>,
   locale?: string,

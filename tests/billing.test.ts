@@ -415,7 +415,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       expect(storage.map.size).toBe(0)
       expect(client.getPendingCheckoutAttemptId()).toBeNull()
 
-      // A fresh instance can detect sign-out before it has ever acquired a token.
       await client.checkout(SAMPLE_PKG, checkoutOptions)
       const signedOut = createInternalAppActor({ ...config, getToken: () => null })
       await expect(signedOut.resumeCheckout()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
@@ -551,7 +550,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         cancelUrl: 'https://app.localhost:19418/pricing',
       })
 
-      // Non-backend rejects opts.mode and omits createRedemptionLink / requestRedemptionEmail
       await expect(
         (client as unknown as BackendAppActorClient).checkout(SAMPLE_PKG, { mode: 'guest' }),
       ).rejects.toMatchObject({
@@ -593,7 +591,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         subscriptionId: 'sub_123',
         returnUrl: 'https://app.localhost:19418/pricing',
       })
-      // Every request used a distinct nonce
       const nonces = new Set(seen.map((req) => req.headers.get('X-AppActor-Nonce')))
       expect(nonces.size).toBe(5)
     } finally {
@@ -632,7 +629,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         if (fail401Count > 0) {
           fail401Count -= 1
           const sentToken = (new Headers(init?.headers).get('Authorization') ?? '').replace(/^Bearer /, '')
-          // Simulate token refresh happening before retry; return UNSIGNED 401!
           if (currentToken === jwtA1) currentToken = jwtA2
           return new Response(
             JSON.stringify({
@@ -658,7 +654,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     const listenerEvents: Array<CustomerInfo | null> = []
     client.onCustomerInfoChanged((info) => listenerEvents.push(info))
 
-    // 1. Concurrent calls share a single token fetch
     await Promise.all([
       client.getCustomerInfo(),
       client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' }),
@@ -667,14 +662,12 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(listenerEvents).toHaveLength(1)
 
-    // 2. Unsigned 401 triggers 1 refresh retry with jwtA2 (same sub), succeeds without SIGNATURE_INVALID or clearing snapshot
     fail401Count = 1
     const afterRefresh = await client.getCustomerInfo()
     expect(afterRefresh.accessStatus).toBe('active')
     expect(seenAuth.slice(-2)).toEqual([`Bearer ${jwtA1}`, `Bearer ${jwtA2}`])
     expect(seenPaths.every((p) => !p.includes('/guest/'))).toBe(true)
 
-    // 3. An unsigned 401 with an unchanged token cannot invalidate the session.
     fail401Count = 2
     try {
       await client.getCustomerInfo()
@@ -689,7 +682,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     expect(client.getCustomerInfoSnapshot()).toEqual(afterRefresh)
     expect(listenerEvents).toHaveLength(1)
 
-    // 4. Token identity change (jwtA2 -> jwtB) clears cached snapshot & notifies listeners before fetching B
     fail401Count = 0
     await client.getCustomerInfo()
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
@@ -699,7 +691,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     expect(listenerEvents.slice(eventsBeforeSwitch)[0]).toBeNull()
     expect(listenerEvents.slice(eventsBeforeSwitch)[1]?.accessStatus).toBe('active')
 
-    // 5. getToken() returning null clears snapshot & notifies listeners & throws AUTH_REQUIRED (never guest)
     const eventsBeforeLogout = listenerEvents.length
     currentToken = null
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
@@ -786,12 +777,10 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     const events: Array<CustomerInfo | null> = []
     client.onCustomerInfoChanged((info) => events.push(info))
 
-    // Seed snapshot with premium: true
     await client.getCustomerInfo()
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
-    // Caller abort preserves snapshot
     const controller = new AbortController()
     mode = 'abort_throw'
     controller.abort()
@@ -802,20 +791,17 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
-    // AbortError thrown by getToken() also preserves snapshot
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'ABORTED' })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
-    // Transient NETWORK_ERROR preserves snapshot
     mode = 'network_throw'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
-    // Auth failure in getToken() clears snapshot and notifies listeners with null
     mode = 'auth_throw'
     await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
@@ -891,7 +877,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       signingPublicKey: kp.publicKeyBase64,
       getToken: async () => {
         getTokenCalls += 1
-        // Fail on the refresh call after a 401 response
         if (return401 && getTokenCalls % 2 === 1 && refreshFailure !== null) {
           throw refreshFailure
         }
@@ -985,7 +970,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
         locale: 'tr-TR',
       })
 
-      // Omitted when not provided
       await client.checkout(SAMPLE_PKG)
       expect('customerEmail' in seenBodies[2]).toBe(false)
       expect('locale' in seenBodies[2]).toBe(false)
@@ -994,7 +978,6 @@ describe("session: 'direct' runtime (/v1/billing/me/*)", () => {
       await client.createPortalSession()
       expect('locale' in seenBodies[3]).toBe(false)
 
-      // Preserves IDENTITY_AUTH_DISABLED and ANONYMOUS_IDENTITY_NOT_ALLOWED cleanly
       for (const code of ['IDENTITY_AUTH_DISABLED', 'ANONYMOUS_IDENTITY_NOT_ALLOWED'] as const) {
         const errClient = createInternalAppActor({
           publicKey: PK,
@@ -1146,7 +1129,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         }) as typeof fetch,
       })
 
-      // Lazy generation: storage untouched until first guest network call
       expect(storage.map.size).toBe(0)
 
       expect(client.session).toBe('guest')
@@ -1211,7 +1193,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         expect(req.url).not.toContain(guestSecret)
       }
 
-      // A second client instance with the same publicKey + env reuses the persisted guestSecret
       let reusedAuth = ''
       let guestStatus = 'claimable'
       const client2 = createInternalAppActor({
@@ -1394,12 +1375,10 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
         }) as typeof fetch,
       })
 
-      // Unsafe portalUrl rejected
       await expect(client.resumeCheckout('att_guest_mem')).rejects.toMatchObject({
         code: 'VALIDATION_ERROR',
       })
 
-      // Raw guestSecret scrubbed from error message and details
       try {
         await client.createRedemptionLink('att_guest_mem', {
           bounceBaseUrl: 'https://app.localhost:19418/redeem',
@@ -1415,7 +1394,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       expect(auths[0]).toBe(auths[1])
       expect(leakedSecret).toMatch(/^[0-9a-f]{64}$/)
 
-      // Preserves GUEST_CHECKOUT_DISABLED cleanly
       const disabledClient = createInternalAppActor({
         publicKey: PK,
         environment: 'sandbox',
@@ -1493,12 +1471,10 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       expect(seen[0].headers.get('X-AppActor-Signature-Status')).toBe('include')
       expect(seen[0].headers.get('X-AppActor-Signature-Api-Key')).toBe('include')
       expect(seen[0].body).toEqual({ environment: 'sandbox', email: 'Buyer@Example.com' })
-      // Must NOT read or mint guestSecret
       expect(storage.getReads()).toBe(0)
       expect(storage.getWrites()).toBe(0)
       expect(storage.map.size).toBe(0)
 
-      // Local email validation never leaks the raw email into thrown errors
       for (const badEmail of ['', '   ', 'not-an-email', 'a@b', 'a@b.c', 'a..b@example.com', '.a@example.com', 'a.@example.com', 'a\n@b.c', 'a\\b@example.com', `${'a'.repeat(246)}@example.com`]) {
         try {
           await client.requestRedemptionEmail(badEmail)
@@ -1514,7 +1490,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       }
       expect(seen).toHaveLength(1)
 
-      // Preserves GUEST_RECOVERY_DISABLED and redacts raw/lowercased email from error message and details
       const secretEmail = 'PrivateBuyer@Example.com'
       const disabledClient = createInternalAppActor({
         publicKey: PK,
@@ -1645,7 +1620,6 @@ describe("session: 'guest' runtime (/v1/billing/guest/*)", () => {
       expect('cause' in appErr).toBe(false)
     }
 
-    // Cross-realm branded AppActorError is also scrubbed and stripped of cause
     const crossRealm = Object.assign(
       new Error(`Cross-realm ${bearerToken}`, { cause: new Error(bearerToken) }),
       {
@@ -1720,7 +1694,6 @@ describe('request-bound Ed25519 response signing verification', () => {
         name: 'stale timestamp',
         reason: 'timestamp_out_of_range',
         build: (input, init) =>
-          // Timestamp outside accepted range must fail closed
           signedJsonResponse(kp, input, init, okData, { timestampOverride: now - 366 * 86_400 }),
       },
       {
@@ -1774,7 +1747,6 @@ describe('request-bound Ed25519 response signing verification', () => {
       }
     }
 
-    // Valid signature with X-AppActor-Key-Id in signingKeys keyring succeeds
     const keyringClient = createInternalAppActor({
       publicKey: PK,
       environment: 'sandbox',
@@ -2044,7 +2016,6 @@ describe('request-bound Ed25519 response signing verification', () => {
     const jwtA = makeJwt({ iss: 'https://issuer.test', sub: 'user_A' })
     const jwtB = makeJwt({ iss: 'https://issuer.test', sub: 'user_B' })
 
-    // Pause first SHA-256 digest during computeTokenIdentity while a logout runs
     let currentToken: string | null = jwtA
     let releaseDigest!: () => void
     let pausedOnce = false
@@ -2086,7 +2057,6 @@ describe('request-bound Ed25519 response signing verification', () => {
       }
       expect(pausedOnce).toBe(true)
 
-      // Logout runs while req1 is paused in computeTokenIdentity
       currentToken = null
       await expect(logoutRaceClient.getCustomerInfo()).rejects.toMatchObject({
         code: 'AUTH_REQUIRED',
@@ -2098,7 +2068,6 @@ describe('request-bound Ed25519 response signing verification', () => {
       expect(fetchCalls).toBe(0)
       expect(logoutRaceClient.getCustomerInfoSnapshot()).toBeNull()
 
-      // Subsequent login as user B must not see stale identity A
       currentToken = jwtB
       await logoutRaceClient.getCustomerInfo()
       expect(fetchCalls).toBe(1)
@@ -2109,7 +2078,6 @@ describe('request-bound Ed25519 response signing verification', () => {
       digestSpy.mockRestore()
     }
 
-    // Same-tick retry immediately after aborting a stalled sole-waiter getToken()
     let tokenCalls = 0
     let resolveSecond!: (value: string | null) => void
     const abortRetryClient = createInternalAppActor({
@@ -2190,11 +2158,9 @@ describe('request-bound Ed25519 response signing verification', () => {
       }) as typeof fetch,
     })
 
-    // Establish session for user A
     await client.getCustomerInfo()
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
-    // Switch to user B before probe 1 of resumeCheckout()
     currentToken = jwtB
     const result = await client.resumeCheckout('att_switch_retry')
     expect(statusCalls).toBe(2)
@@ -2236,11 +2202,9 @@ describe('request-bound Ed25519 response signing verification', () => {
       }) as typeof fetch,
     })
 
-    // Establish session for user A
     await client.getCustomerInfo()
     expect(getTokenCalls).toBe(1)
 
-    // Switch to user B and fire two concurrent calls that share the same token slot
     currentToken = jwtB
     const [info, portal] = await Promise.all([
       client.getCustomerInfo(),

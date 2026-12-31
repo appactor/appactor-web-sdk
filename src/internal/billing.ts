@@ -248,7 +248,6 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
 
   return {
     isGuestSecretPersisted(): boolean {
-      // Read back at checkout completion in case the write silently failed or storage changed.
       if (!guestSession) return false
       try {
         return getSessionStorageSafe()?.getItem(guestSession.storageKey) === guestSession.secret
@@ -264,7 +263,6 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
       const reqBodyBytes =
         rawBody !== undefined ? new TextEncoder().encode(rawBody) : new Uint8Array(0)
 
-      // Bind every attempt, including the refresh retry, to the same serialized body.
       const send = (credential: string | null, epoch: number) =>
         sendSignedBillingRequest(core, credential, options, rawBody, reqBodyBytes, epoch)
 
@@ -322,8 +320,6 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         return first
       }
 
-      // An unsigned challenge can prompt one refresh, but cannot invalidate
-      // the session. A normal provider lookup still handles sign-out/switches.
       let refreshedToken: string | null
       try {
         refreshedToken = (await acquireDirectToken({ forceRefresh: true, signal: options.signal })).token
@@ -347,7 +343,6 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
         throw first.error
       }
 
-      // Reserve the invalidation before onAttemptStart assigns the retry's commit sequence.
       const clearSeq = refreshedIdentity !== identity ? core.nextCustomerInfoSeq() : null
       const retry = await send(refreshedToken, runEpoch)
       core.assertActive(options.signal, runEpoch, retry.kind === 'ok' ? retry.requestId : retry.error.requestId)

@@ -13,8 +13,6 @@ import { validationError } from './validation.js'
 
 type Checkout = Awaited<ReturnType<typeof initializeStripeCheckout>>
 
-// Stripe permits one live instance across clients. Keep non-cancellable Stripe calls in
-// order even when the caller has already stopped waiting for ready.
 let lifecycleQueue = Promise.resolve()
 let reclaimActive: (() => Promise<void>) | undefined
 
@@ -82,7 +80,6 @@ export function mountCheckout(
     untrack()
     external?.removeEventListener('abort', cancel)
     queuedTeardown = enqueue(releaseOnce)
-    // Automatic cleanup (client.destroy, session changes, signal) has no awaiting caller.
     queuedTeardown.catch(() => {})
   }
 
@@ -91,7 +88,6 @@ export function mountCheckout(
       throw validationError('Destroy the active Embedded Checkout before creating another.')
     }
     cancel()
-    // Already inside the queue. Waiting for a queued destroy here would deadlock.
     return releaseOnce()
   }
 
@@ -124,7 +120,6 @@ export function mountCheckout(
   async function complete(attemptId: string) {
     if (signal.aborted || completed) return
     completed = true
-    // The same server-confirmed path also handles redirects and deduplicates events.
     await resumeCheckoutAttempt(core, attemptId, { signal }).catch(() => {})
     if (!signal.aborted) await onComplete?.()
   }
@@ -156,7 +151,6 @@ export function mountCheckout(
       reclaimActive = reclaim
       return result
     } catch (err) {
-      // Preserve the setup error in raceAbort and finish destruction in this queue turn.
       const error = safeError(err)
       controller.abort(error)
       await releaseOnce().catch(() => {})
@@ -175,7 +169,6 @@ export function mountCheckout(
   }
 
   const ready = raceAbort(enqueue(setup), signal).catch(fail)
-  // StrictMode can discard a handle without ever observing its ready promise.
   ready.catch(() => {})
 
   return {

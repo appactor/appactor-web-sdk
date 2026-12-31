@@ -452,7 +452,6 @@ describe('Ed25519 v2 180-byte cert-chain verification', () => {
         nowSeconds: nowSec,
       })
 
-    // Valid
     await expect(
       verifyWithBlob(
         makeV2Blob({
@@ -465,7 +464,6 @@ describe('Ed25519 v2 180-byte cert-chain verification', () => {
       ),
     ).resolves.toBeUndefined()
 
-    // Expired
     await expect(
       verifyWithBlob(
         makeV2Blob({
@@ -478,7 +476,6 @@ describe('Ed25519 v2 180-byte cert-chain verification', () => {
       ),
     ).rejects.toMatchObject({ code: 'SIGNATURE_INVALID', details: { reason: 'intermediate_key_expired' } })
 
-    // Future issuedAt
     await expect(
       verifyWithBlob(
         makeV2Blob({
@@ -491,7 +488,6 @@ describe('Ed25519 v2 180-byte cert-chain verification', () => {
       ),
     ).rejects.toMatchObject({ code: 'SIGNATURE_INVALID', details: { reason: 'intermediate_cert_invalid' } })
 
-    // Bad flags byte (0x01)
     await expect(
       verifyWithBlob(
         makeV2Blob({
@@ -505,7 +501,6 @@ describe('Ed25519 v2 180-byte cert-chain verification', () => {
       ),
     ).rejects.toMatchObject({ code: 'SIGNATURE_INVALID', details: { reason: 'signature_invalid' } })
 
-    // Bad root sig
     await expect(
       verifyWithBlob(
         makeV2Blob({
@@ -572,21 +567,17 @@ describe('per-instance clock-skew calibration', () => {
         fetch: mockFetch,
       })
 
-      // catalog-v1 alone cannot calibrate clientA
       await expect(clientA.getOfferings()).rejects.toMatchObject({
         code: 'SIGNATURE_INVALID',
         details: { reason: 'timestamp_out_of_range' },
       })
 
-      // Nonce-bound billing response calibrates clientA and succeeds
       const infoA = await clientA.getCustomerInfo()
       expect(infoA.accessStatus).toBe('active')
 
-      // Subsequent catalog-v1 call on calibrated clientA succeeds
       const offeringsA = await clientA.getOfferings()
       expect(offeringsA.environment).toBe('sandbox')
 
-      // Separate instance clientB remains uncalibrated (zero global state leakage)
       await expect(clientB.getOfferings()).rejects.toMatchObject({
         code: 'SIGNATURE_INVALID',
         details: { reason: 'timestamp_out_of_range' },
@@ -617,13 +608,11 @@ describe('per-instance clock-skew calibration', () => {
       expect(core.calibrateClock(serverNowSec)).toBe(true)
       expect(core.isClockCalibrated()).toBe(true)
 
-      // Within tolerance: monotonic and wall both advance by 10s
       wallMs += 10_000
       monoMs += 10_000
       expect(core.getCalibratedNowSeconds()).toBeCloseTo(serverNowSec + 10, 3)
       expect(core.isClockCalibrated()).toBe(true)
 
-      // Simulated sleep: wall clock jumps +60s while performance.now() stands still
       wallMs += 60_000
       expect(core.getCalibratedNowSeconds()).toBe(Math.floor(wallMs / 1000))
       expect(core.isClockCalibrated()).toBe(false)
@@ -650,7 +639,6 @@ describe('per-instance clock-skew calibration', () => {
       globalThis.performance.now = () => monoMs
     }
     try {
-      // Expired v2 cert whose timestamp falls inside [issuedAt, expiresAt) must fail closed
       const pkHash = await sha256HexNode(PK)
       const catalogTarget = `/v1/public/catalog/${pkHash}/web/sandbox/offerings`
       const expiredReplayClient = createInternalAppActor({
@@ -691,14 +679,12 @@ describe('per-instance clock-skew calibration', () => {
       await expect(expiredReplayClient.getCustomerInfo()).rejects.toMatchObject({
         code: 'SIGNATURE_INVALID',
       })
-      // Clock must not have been calibrated backwards to pastTs
       await expect(expiredReplayClient.getOfferings()).rejects.toMatchObject({
         code: 'SIGNATURE_INVALID',
         details: { reason: 'timestamp_out_of_range' },
       })
       expiredReplayClient.destroy()
 
-      // Calibrated core refuses backwards rollback beyond recalibration tolerance
       const core = createClientCore(
         validateConfig({ publicKey: PK, environment: 'sandbox', session: 'backend' }),
       )
@@ -708,7 +694,6 @@ describe('per-instance clock-skew calibration', () => {
       expect(core.calibrateClock(deviceNowSec - 20)).toBe(false)
       expect(core.getCalibratedNowSeconds()).toBeCloseTo(deviceNowSec + 10, 3)
 
-      // Calibrated billing client refuses skew-retry at an earlier server timestamp
       let billingCall = 0
       const calibratedClient = createInternalAppActor({
         publicKey: PK,
