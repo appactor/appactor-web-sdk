@@ -1,3 +1,4 @@
+import { redactErrorShape } from './internal/error-redaction.js'
 import type { AppActorErrorCode, AppActorErrorShape } from './types.js'
 
 const APP_ACTOR_ERROR_BRAND = Symbol.for('appactor.web.AppActorError')
@@ -12,23 +13,20 @@ export class AppActorError extends Error implements AppActorErrorShape {
   readonly details?: AppActorErrorShape['details']
 
   constructor(shape: AppActorErrorShape, options?: { cause?: unknown }) {
-    if (options !== undefined) {
-      super(shape.message, options)
-    } else {
-      super(shape.message)
-    }
+    const safe = redactErrorShape(shape)
+    super(safe.message, safe === shape ? options : undefined)
     this.name = 'AppActorError'
-    this.code = shape.code
-    this.retryable = shape.retryable
-    this.requestId = shape.requestId
-    if (shape.status !== undefined) {
-      this.status = shape.status
+    this.code = safe.code
+    this.retryable = safe.retryable
+    this.requestId = safe.requestId
+    if (safe.status !== undefined) {
+      this.status = safe.status
     }
-    if (shape.retryAfterMs !== undefined) {
-      this.retryAfterMs = shape.retryAfterMs
+    if (safe.retryAfterMs !== undefined) {
+      this.retryAfterMs = safe.retryAfterMs
     }
-    if (shape.details !== undefined) {
-      this.details = shape.details
+    if (safe.details !== undefined) {
+      this.details = safe.details
     }
     Object.defineProperty(this, APP_ACTOR_ERROR_BRAND, { value: true })
     Object.setPrototypeOf(this, new.target.prototype)

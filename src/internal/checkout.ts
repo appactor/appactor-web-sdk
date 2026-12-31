@@ -3,6 +3,8 @@ import type {
   BrowserCheckoutOptions,
   CheckoutOptions,
   CheckoutResult,
+  EmbeddedCheckoutReadyResult,
+  MountCheckoutOptions,
   WebPackage,
   WebUtmParams,
 } from '../types.js'
@@ -21,33 +23,15 @@ import {
   validationError,
 } from './validation.js'
 
-type AnyCheckoutOptions = BackendCheckoutOptions & BrowserCheckoutOptions
+type SessionResponse = Pick<HttpResponse<unknown>, 'data' | 'requestId' | 'epoch'>
 
-function finishCheckout(
-  core: ClientCore,
-  { data, requestId }: Pick<HttpResponse<unknown>, 'data' | 'requestId'>,
-): CheckoutResult {
-  if (!isPlainObject(data) || !isPendingAttemptId(data.attemptId)) {
-    throw validationError('Invalid checkout response or attemptId.', requestId)
-  }
-  if (data.reused !== undefined && typeof data.reused !== 'boolean') {
-    throw validationError('Invalid reused flag in checkout response.', requestId)
-  }
-  const url = requireValidUrl(data.url, 'url', requestId, core.config.environment)
-  core.pendingCheckout.set(data.attemptId)
-  if (data.reused !== true) {
-    core.checkoutEvents.started(data.attemptId, data.checkoutSessionId ?? data.sessionId)
-  }
-  return { attemptId: data.attemptId, url, reused: data.reused ?? false }
-}
-
-export async function startCheckout(
+async function requestCheckout(
   core: ClientCore,
   pkg: WebPackage,
-  opts?: CheckoutOptions,
-): Promise<CheckoutResult> {
-  const rawOpts = opts as AnyCheckoutOptions | undefined
-  core.assertActive(rawOpts?.signal)
+  opts: BackendCheckoutOptions & BrowserCheckoutOptions,
+  embedded?: { uiMode: 'embedded'; returnUrl: string; redirectOnCompletion: 'always' | 'if_required' },
+): Promise<SessionResponse> {
+  core.assertActive(opts.signal)
   assertSessionAllowed(core, 'checkout()', ['backend', 'direct', 'guest'])
   if (!isPlainObject(pkg)) {
     throw validationError('checkout() requires a valid WebPackage object.')
@@ -56,16 +40,12 @@ export async function startCheckout(
   const offeringKey = requireNonEmptyString(pkg.offeringKey, 'pkg.offeringKey')
   const packageKey = requireNonEmptyString(pkg.lookupKey, 'pkg.lookupKey')
   const revision = requireNonEmptyString(pkg.revision, 'pkg.revision')
-  const idempotencyKey = resolveIdempotencyKey(rawOpts?.idempotencyKey)
-  const customerEmail =
-    rawOpts?.customerEmail !== undefined
-      ? validateEmail(rawOpts.customerEmail, 'customerEmail')
-      : undefined
-  const locale =
-    rawOpts?.locale !== undefined
-      ? requireNonEmptyString(rawOpts.locale, 'locale')
-      : undefined
-  const override = rawOpts?.utm
+  const idempotencyKey = resolveIdempotencyKey(opts.idempotencyKey)
+  const customerEmail = opts.customerEmail !== undefined
+    ? validateEmail(opts.customerEmail, 'customerEmail')
+    : undefined
+  const locale = opts.locale !== undefined ? requireNonEmptyString(opts.locale, 'locale') : undefined
+  const override = opts.utm
   let utm: WebUtmParams | undefined
   if (override === undefined) {
     utm = core.utm.get()
@@ -73,73 +53,102 @@ export async function startCheckout(
     utm = normalizeUtmParams(override)
   }
 
-  if (core.config.session === 'backend') {
-    if (rawOpts?.mode !== undefined && rawOpts.mode !== 'account' && rawOpts.mode !== 'guest') {
-      throw validationError("mode must be 'account' or 'guest'.")
-    }
-    const requestSeq = rawOpts?.mode === 'guest' ? 0 : core.nextCustomerInfoSeq()
-    let res: HttpResponse<unknown>
-    try {
-      res = await requestBackendJson<unknown>(
+  const body = { offeringKey, packageKey, revision, customerEmail, locale, utm }
+  const { session, environment } = core.config
+  try {
+    if (session === 'backend') {
+      const { mode } = opts
+      if (mode !== undefined && mode !== 'account' && mode !== 'guest') {
+        throw validationError("mode must be 'account' or 'guest'.")
+      }
+      return await requestBackendJson(
         core,
         requestEpoch,
-        requestSeq,
+        mode === 'guest' ? 0 : core.nextCustomerInfoSeq(),
         {
           url: `${core.config.basePath}/checkout`,
           method: 'POST',
           headers: { 'Idempotency-Key': idempotencyKey },
-          body: {
-            offeringKey,
-            packageKey,
-            revision,
-            ...(rawOpts?.mode !== undefined ? { mode: rawOpts.mode } : {}),
-            ...(customerEmail !== undefined ? { customerEmail } : {}),
-            ...(locale !== undefined ? { locale } : {}),
-            ...(utm !== undefined ? { utm } : {}),
-          },
-          signal: rawOpts?.signal,
+          body: { ...body, mode, ...embedded },
+          signal: opts.signal,
         },
-        rawOpts?.mode !== 'guest',
+        mode !== 'guest',
       )
-    } catch (err) {
-      throw customerEmail ? redactEmailFromError(err, customerEmail) : err
     }
-    assertStillActive(core, requestEpoch, rawOpts?.signal, res.requestId)
-    return finishCheckout(core, res)
-  }
-
-  if (rawOpts?.mode !== undefined) {
-    throw validationError("mode is only supported in session: 'backend'.")
-  }
-  const successUrl = resolveRedirectUrl(rawOpts?.successUrl, 'successUrl', core.config.environment)
-  const cancelUrl = resolveRedirectUrl(rawOpts?.cancelUrl, 'cancelUrl', core.config.environment)
-  const path =
-    core.config.session === 'direct'
-      ? '/v1/billing/me/checkout/sessions'
-      : '/v1/billing/guest/checkout/sessions'
-
-  let res
-  try {
-    res = await core.billing.request({
-      path,
+    if (opts.mode !== undefined) {
+      throw validationError("mode is only supported in session: 'backend'.")
+    }
+    const redirects = embedded ?? {
+      successUrl: resolveRedirectUrl(opts.successUrl, 'successUrl', environment),
+      cancelUrl: resolveRedirectUrl(opts.cancelUrl, 'cancelUrl', environment),
+    }
+    return await core.billing.request({
+      path: session === 'direct' ? '/v1/billing/me/checkout/sessions' : '/v1/billing/guest/checkout/sessions',
       method: 'POST',
       idempotencyKey,
-      body: {
-        environment: core.config.environment,
-        offeringKey,
-        packageKey,
-        revision,
-        successUrl,
-        cancelUrl,
-        ...(customerEmail !== undefined ? { customerEmail } : {}),
-        ...(locale !== undefined ? { locale } : {}),
-        ...(utm !== undefined ? { utm } : {}),
-      },
-      signal: rawOpts?.signal,
+      body: { environment, ...body, ...redirects },
+      signal: opts.signal,
     })
   } catch (err) {
     throw customerEmail ? redactEmailFromError(err, customerEmail) : err
   }
-  assertStillActive(core, res.epoch, rawOpts?.signal, res.requestId)
-  return finishCheckout(core, res)
+}
+
+function readSession(core: ClientCore, res: SessionResponse, signal?: AbortSignal) {
+  const { data, requestId } = res
+  assertStillActive(core, res.epoch, signal, requestId)
+  if (!isPlainObject(data) || !isPendingAttemptId(data.attemptId)) {
+    throw validationError('Invalid checkout response or attemptId.', requestId)
+  }
+  if (data.reused !== undefined && typeof data.reused !== 'boolean') {
+    throw validationError('Invalid reused flag in checkout response.', requestId)
+  }
+  const { attemptId, reused = false } = data
+  const sessionId = data.checkoutSessionId ?? data.sessionId
+  function record() {
+    core.pendingCheckout.set(attemptId)
+    if (!reused) core.checkoutEvents.started(attemptId, sessionId)
+  }
+  return { data, requestId, attemptId, reused, sessionId, record }
+}
+
+export async function startCheckout(
+  core: ClientCore,
+  pkg: WebPackage,
+  opts?: CheckoutOptions,
+): Promise<CheckoutResult> {
+  const res = await requestCheckout(core, pkg, opts ?? {})
+  const { data, requestId, attemptId, reused, record } = readSession(core, res, opts?.signal)
+  const url = requireValidUrl(data.url, 'url', requestId, core.config.environment)
+  record()
+  return { attemptId, url, reused }
+}
+
+export async function startEmbeddedCheckout(core: ClientCore, pkg: WebPackage, opts: MountCheckoutOptions) {
+  const { redirectOnCompletion = 'if_required' } = opts
+  if (redirectOnCompletion !== 'if_required' && redirectOnCompletion !== 'always') {
+    throw validationError("redirectOnCompletion must be 'if_required' or 'always'.")
+  }
+  const returnUrl = resolveRedirectUrl(
+    requireNonEmptyString(opts.returnUrl, 'returnUrl'), 'returnUrl', core.config.environment,
+  )
+  const res = await requestCheckout(core, pkg, opts, { uiMode: 'embedded', returnUrl, redirectOnCompletion })
+  const { data, requestId, attemptId, sessionId, reused, record } = readSession(core, res, opts.signal)
+  const { clientSecret } = data
+  if (
+    data.uiMode !== 'embedded' || typeof clientSecret !== 'string' || !clientSecret.trim() ||
+    typeof sessionId !== 'string' || !/^cs_[A-Za-z0-9_-]+$/.test(sessionId) || sessionId.includes('_secret_') ||
+    attemptId.includes(clientSecret) || sessionId.includes(clientSecret)
+  ) {
+    throw validationError('Invalid embedded checkout response.', requestId)
+  }
+  const publishableKey = opts.stripe ? undefined : requireNonEmptyString(
+    opts.publishableKey ?? data.stripePublishableKey, 'Stripe publishable key', requestId,
+  )
+  const result: EmbeddedCheckoutReadyResult = {
+    attemptId, checkoutSessionId: sessionId, reused,
+    ...(core.config.session === 'guest' && { storagePersisted: core.billing.isGuestSecretPersisted() }),
+  }
+  record()
+  return { result, clientSecret, publishableKey }
 }

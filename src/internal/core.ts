@@ -87,6 +87,7 @@ export interface ClientCore {
   onCustomerInfoChanged(listener: CustomerInfoListener): () => void
   advanceEpoch(): number
   trackAbortController(controller: AbortController): () => void
+  trackCheckoutController(controller: AbortController): () => void
   destroy(): void
 }
 
@@ -103,6 +104,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     ? createCustomerInfoSnapshot(config.initialCustomerInfo)
     : null
   const activeControllers = new Set<AbortController>()
+  const checkoutControllers = new Set<AbortController>()
   const epochAgnosticControllers = new Set<AbortController>()
   const listeners = new Set<CustomerInfoListener>()
 
@@ -113,6 +115,13 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     for (const controller of controllers) {
       controller.abort(abortError)
     }
+  }
+
+  // Backend identity changes invalidate checkout handles without invalidating
+  // the CustomerInfo request that detected the change.
+  const resetCheckouts = () => {
+    core.pendingCheckout.clear()
+    abortControllers(checkoutControllers)
   }
 
   const http = createHttpTransport({
@@ -219,7 +228,10 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       }
       latestCommittedInfoSeq = seq
       const switchedAccount = customerInfo !== null && customerInfo.appUserId !== next.appUserId
-      if (switchedAccount) core.pendingCheckout.clear()
+      if (switchedAccount) {
+        if (config.session === 'backend') resetCheckouts()
+        else core.pendingCheckout.clear()
+      }
       const changed = customerInfo === null || switchedAccount || !isCustomerInfoEqual(customerInfo, next)
       if (!changed && customerInfo?.fetchedAt === next.fetchedAt) {
         return true
@@ -251,7 +263,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       }
       latestCommittedInfoSeq = seq
       const hadSnapshot = customerInfo !== null
-      if (config.session === 'backend' && hadSnapshot) core.pendingCheckout.clear()
+      if (config.session === 'backend' && hadSnapshot) resetCheckouts()
       customerInfo = null
       if (notify && hadSnapshot) {
         for (const listener of Array.from(listeners)) {
@@ -283,7 +295,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
 
     advanceEpoch(): number {
       epoch += 1
-      core.pendingCheckout.clear()
+      resetCheckouts()
       abortControllers(activeControllers)
       return epoch
     },
@@ -292,6 +304,13 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       activeControllers.add(controller)
       return () => {
         activeControllers.delete(controller)
+      }
+    },
+
+    trackCheckoutController(controller: AbortController): () => void {
+      checkoutControllers.add(controller)
+      return () => {
+        checkoutControllers.delete(controller)
       }
     },
 
@@ -305,6 +324,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       core.utm.destroy()
       epoch += 1
       customerInfo = null
+      abortControllers(checkoutControllers)
       abortControllers(activeControllers)
       abortControllers(epochAgnosticControllers)
       listeners.clear()

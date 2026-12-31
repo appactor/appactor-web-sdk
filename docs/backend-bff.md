@@ -22,30 +22,70 @@ Every BFF endpoint must:
 
 | Browser Endpoint | Upstream AppActor call (`Bearer sk_...` except for recovery) | Required Upstream Fields & Notes |
 | --- | --- | --- |
-| `POST /api/billing/checkout` | `POST /v1/web/checkout/sessions` | Binds `appId`, `environment`, `offeringKey`, `packageKey`, `revision`, `successUrl`, `cancelUrl`, and verified `appUserId` (or SHA-256 `guestSessionHash` when `mode === 'guest'`, minting an `HttpOnly` guest cookie if absent). Consume `mode` locally and **do not** forward `mode` upstream (strict schema rejects unknown fields). Forward required `Idempotency-Key` (for SDK checkout) and optional `customerEmail`, `locale`, and `utm`. Preserve `attemptId`, `url` and the server’s `reused` flag. The SDK defaults an omitted flag to `false`. |
+| `POST /api/billing/checkout` | `POST /v1/web/checkout/sessions` | Bind `appId`, `environment`, `offeringKey`, `packageKey`, `revision` and verified `appUserId` or SHA-256 `guestSessionHash`. Mint an `HttpOnly` guest cookie if needed for `mode: 'guest'`. Consume `mode` locally. Forward `Idempotency-Key` and optional `customerEmail`, `locale` and `utm`. Select callback fields by [checkout UI mode](#embedded-checkout-contract). |
 | `GET /api/billing/checkout/:attemptId` | `GET /v1/web/checkout/sessions/:attemptId?environment=<env>&...` | Requires query param `environment` plus **exactly one** of `appUserId` or `guestSessionHash` (and optional `appId`). Verifies `:attemptId` belongs to the current signed-in session or guest `HttpOnly` cookie (`404`/`403` otherwise). |
 | `GET /api/billing/entitlements` | `GET /v1/web/users/:id/entitlements?environment=<env>` | Signed-in session only (`401 AUTH_REQUIRED` otherwise). Requires `environment` query param (optional `appId`). |
 | `POST /api/billing/portal` | `POST /v1/web/billing-portal/sessions` | Signed-in session only (`401 AUTH_REQUIRED` for guest). Sends `appUserId`, `returnUrl`, `environment` (plus optional `appId`, `subscriptionId`, `locale`, and `Idempotency-Key`). Returns `{ url }`. |
 | `POST /api/billing/checkout/:attemptId/redemption-link` | `POST /v1/web/redemption-links` | Guest `HttpOnly` session matching `:attemptId` only; explicit user click only. Sends `appId`, `environment`, `attemptId`, `guestSessionHash`, `bounceBaseUrl`, and optional `regenerate` (`boolean`). Forward the upstream `data` object unchanged. The SDK exposes `{ url }` from `createRedemptionLink()`. |
 | `POST /api/billing/redemption-links/recover` | `POST /v1/billing/guest/redemption-links/recover` using `X-API-Key: pk_...` | Receives `{ email }`. The BFF supplies the environment and verified origin. Requires no guest cookie and returns `{ accepted: true }` when enabled. |
 
+## Embedded Checkout contract
+
+Both checkout methods use the same authenticated BFF route. Keep the identity choice (`mode`) separate from the presentation choice (`uiMode`). The upstream schema rejects `mode`.
+
+- **Hosted** — `checkout()` omits `uiMode`. Supply your server's `successUrl` and `cancelUrl` and return `{ attemptId, url, reused }`.
+- **Embedded** — `mountCheckout()` adds `uiMode: 'embedded'`, an absolute `returnUrl` and `redirectOnCompletion: 'if_required' | 'always'` (default `'if_required'`). Validate the exact return URL against your server configuration and forward these three fields. Omit both `successUrl` and `cancelUrl`. AppActor maps `returnUrl` to Stripe's `return_url`.
+
+For embedded sessions, unwrap the upstream `data` object and preserve these fields. Both session IDs refer to the same Stripe Checkout Session. There is no hosted `url`.
+
+```json
+{
+  "attemptId": "00000000-0000-4000-8000-000000000001",
+  "sessionId": "cs_test_example",
+  "checkoutSessionId": "cs_test_example",
+  "uiMode": "embedded",
+  "clientSecret": "<in-memory Stripe Checkout Session secret>",
+  "stripePublishableKey": "pk_test_example",
+  "reused": false
+}
+```
+
+**Keep `clientSecret` strictly in memory.** Pass it only in the HTTPS checkout response to the initiating browser with `Cache-Control: private, no-store`. Disable response-body capture in logs, tracing and analytics. Never put it in URLs, cookies, storage, databases or idempotency caches. The SDK supplies it to Stripe.js. Use `attemptId` for subsequent status and redemption requests.
+
+Verify that the Stripe connection has the matching Stripe publishable key (`pk_test_` for sandbox or `pk_live_` for production). If OAuth did not supply it, configure it in the AppActor Stripe settings. Keep the AppActor Web key in `createAppActor()`.
+
+## Apple Pay and Content Security Policy
+
+1. Serve checkout over HTTPS. In the Stripe account that creates the sessions, register each checkout hostname, including subdomains, under [Payment Method Domains](https://docs.stripe.com/payments/payment-methods/pmd-registration). Check registration in sandbox and live mode. AppActor's redirect allowlist is a separate setting.
+2. If Stripe requests Apple Pay domain verification, serve the supplied file unchanged at `https://<checkout-host>/.well-known/apple-developer-merchantid-domain-association`. Allow public access without authentication, redirects or an SPA fallback. Confirm Apple Pay is active for the domain in Stripe.
+3. Merge the following sources into your existing CSP. Keep your app's sources, including `'self'` for the BFF and your AppActor catalog origin in `connect-src`. Include `https://hooks.stripe.com` for 3D Secure and redirect methods. See [Stripe's CSP guide](https://docs.stripe.com/security/guide#content-security-policy) for additional features such as Link.
+
+```text
+script-src https://js.stripe.com https://*.js.stripe.com https://checkout.stripe.com;
+frame-src https://checkout.stripe.com https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com;
+connect-src https://api.stripe.com https://checkout.stripe.com;
+img-src https://*.stripe.com;
+```
+
+Pass the page's per-response nonce as `scriptNonce` if required by `script-src`. Load Stripe.js directly from Stripe without SRI. Supplying an initialized `stripe` instance skips the SDK's script injection.
+
 ## Configure Allowed Redirect URLs
 
 Under **Dashboard → App → Stripe policies → Web checkout → Allowed redirect URLs**, register **exact full callback URLs** separately for **Production** and **Sandbox**:
 
-- **Exact full URL match required:** Every `successUrl`, `cancelUrl`, and browser-direct `returnUrl` must match an entry in **Allowed redirect URLs** character-for-character — including scheme, host, port (if non-default), path, and query string (e.g. `https://example.com/pricing?checkout=return`, **not** just the bare origin `https://example.com`). No fragments (`#`), credentials, or wildcards (`*`). Otherwise the API rejects the request with `400 VALIDATION_ERROR`. For backend portal requests, pass a valid `https://` `returnUrl` derived from your trusted app origin (such as `env.PUBLIC_APP_ORIGIN`).
+- **Exact full URL match required** — register the hosted `successUrl` and `cancelUrl` or the embedded `returnUrl`, including scheme, host, port, path and query string. Avoid fragments, credentials and wildcards. The example uses the same `/pricing?checkout=return` route for hosted success and embedded returns. The billing portal has its own `returnUrl` derived from your trusted origin.
 - **`bounceBaseUrl`:** Checked against an exact entry in **Allowed redirect URLs** or a matching origin of an allowlisted entry; register the exact `bounceBaseUrl` URL explicitly per environment.
 - Production requires non-loopback `https://` URLs; Sandbox allows `https://` or loopback `http://` (`localhost`, `*.localhost`, `127.0.0.1`, `::1`, `[::1]`).
 - Example entries to register per environment:
   - **Production** (**Allowed redirect URLs**):
-    - `successUrl`: `https://example.com/pricing?checkout=return`
+    - Hosted `successUrl` or embedded `returnUrl` — `https://example.com/pricing?checkout=return`
     - `cancelUrl`: `https://example.com/pricing?checkout=cancelled`
-    - `returnUrl`: `https://example.com/account`
+    - Portal `returnUrl` — `https://example.com/account`
     - `bounceBaseUrl`: `https://example.com/redeem`
   - **Sandbox** (**Allowed redirect URLs**):
-    - `successUrl`: `http://localhost:3000/pricing?checkout=return`
+    - Hosted `successUrl` or embedded `returnUrl` — `http://localhost:3000/pricing?checkout=return`
     - `cancelUrl`: `http://localhost:3000/pricing?checkout=cancelled`
-    - `returnUrl`: `http://localhost:3000/account`
+    - Portal `returnUrl` — `http://localhost:3000/account`
     - `bounceBaseUrl`: `http://localhost:3000/redeem`
 
 ## 1. Initialize Browser Client
@@ -55,7 +95,7 @@ Use the same Web key, environment and `basePath` on the pricing and return pages
 This example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or supply `canCollect` to check consent. Use `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
 
 ```ts
-import { createAppActor, hasActiveEntitlement } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, type WebPackage } from '@appactor/web'
 
 const appactor = createAppActor({
   publicKey: 'pk_...',
@@ -81,7 +121,17 @@ export async function startCheckout(mode: 'account' | 'guest') {
   window.location.assign(url)
 }
 
-// Run on the success route configured by the BFF.
+// Use this buy action for Embedded Checkout. Await handle.ready in the caller.
+export function startEmbeddedCheckout(pkg: WebPackage, mode: 'account' | 'guest', container: HTMLElement) {
+  return appactor.mountCheckout(pkg, {
+    mode,
+    container,
+    returnUrl: `${window.location.origin}/pricing?checkout=return`,
+    redirectOnCompletion: 'if_required',
+  })
+}
+
+// Run on the hosted success route or embedded return route.
 export async function handleCheckoutReturn(redeemButton: HTMLButtonElement) {
   redeemButton.hidden = true
   if (new URLSearchParams(window.location.search).get('checkout') !== 'return') return
@@ -111,6 +161,8 @@ export async function manageBilling() {
   window.location.assign(url)
 }
 ```
+
+For inline card payments, the SDK polls the BFF status route automatically before invoking any optional `onComplete` callback. Handle `checkout.completed` in the listener above to display confirmed access or enable redemption when `event.status.redemptionEligible` is true. Use `onComplete` only for UI cleanup. For redirect methods such as iDEAL, or when using `'always'`, run `handleCheckoutReturn()` on the return page. See the [handle lifecycle](../README.md#embedded-checkout) for mounting, unmounting and destroying the form.
 
 The SDK tracks the pending ID in this tab. If your server restores the ID separately, call `resumeCheckout(attemptId)`. All statuses except `pending_payment` clear the matching pending ID. Keep the returned `attempt.attemptId` for redemption. The BFF manages the guest cookie, so `storagePersisted` is exclusive to `session: 'guest'`.
 
@@ -245,11 +297,19 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
   if (csrfErr) return csrfErr
 
   const idempotencyKey = req.headers.get('idempotency-key') ?? crypto.randomUUID()
-  const { mode, offeringKey, packageKey, revision, customerEmail, locale, utm } = (await req.json()) as {
+  const {
+    mode, offeringKey, packageKey, revision, customerEmail, locale, utm,
+    uiMode = 'hosted', returnUrl, redirectOnCompletion, successUrl, cancelUrl,
+  } = (await req.json()) as {
     offeringKey: string
     packageKey: string
     revision: string
     mode?: 'account' | 'guest'
+    uiMode?: 'hosted' | 'embedded'
+    returnUrl?: string
+    redirectOnCompletion?: 'if_required' | 'always'
+    successUrl?: string
+    cancelUrl?: string
     customerEmail?: string
     locale?: string
     utm?: { source?: string; medium?: string; campaign?: string; content?: string; term?: string }
@@ -257,6 +317,18 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
 
   if (mode !== undefined && mode !== 'account' && mode !== 'guest') {
     return errorResponse('VALIDATION_ERROR', "mode must be 'account' or 'guest'.", 400)
+  }
+
+  const returnPage = `${env.PUBLIC_APP_ORIGIN}/pricing?checkout=return`
+  if (uiMode === 'embedded') {
+    if (returnUrl !== returnPage || successUrl !== undefined || cancelUrl !== undefined) {
+      return errorResponse('VALIDATION_ERROR', 'Invalid embedded checkout URLs.', 400)
+    }
+    if (redirectOnCompletion !== undefined && redirectOnCompletion !== 'if_required' && redirectOnCompletion !== 'always') {
+      return errorResponse('VALIDATION_ERROR', 'Invalid redirectOnCompletion.', 400)
+    }
+  } else if (uiMode !== 'hosted' || returnUrl !== undefined || redirectOnCompletion !== undefined) {
+    return errorResponse('VALIDATION_ERROR', 'Invalid checkout UI options.', 400)
   }
 
   // Consume `mode` locally — never forward it to /v1/web/checkout/sessions (strict schema rejects unknown keys).
@@ -293,8 +365,9 @@ export async function handleBillingCheckout(req: Request, env: Env, session: Bff
       ...(customerEmail !== undefined ? { customerEmail } : {}),
       ...(locale !== undefined ? { locale } : {}),
       ...(utm !== undefined ? { utm } : {}),
-      successUrl: `${env.PUBLIC_APP_ORIGIN}/pricing?checkout=return`,
-      cancelUrl: `${env.PUBLIC_APP_ORIGIN}/pricing?checkout=cancelled`,
+      ...(uiMode === 'embedded'
+        ? { uiMode, returnUrl: returnPage, redirectOnCompletion: redirectOnCompletion ?? 'if_required' }
+        : { successUrl: returnPage, cancelUrl: `${env.PUBLIC_APP_ORIGIN}/pricing?checkout=cancelled` }),
       ...identity,
     }),
   })

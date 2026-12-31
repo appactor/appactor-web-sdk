@@ -25,7 +25,7 @@ function scopeHash(scope: string): string {
 }
 
 export function isPendingAttemptId(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value)
+  return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value) && !/cs_[\w-]+_secret_/i.test(value)
 }
 
 export function storageScope({ session, publicKey, environment, basePath }: NormalizedConfig): string {
