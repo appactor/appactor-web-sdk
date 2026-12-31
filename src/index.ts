@@ -18,6 +18,8 @@ export type {
   BrowserCheckoutOptions,
   CheckoutAttempt,
   CheckoutAttemptStatus,
+  CheckoutEvent,
+  CheckoutEventListener,
   CheckoutOptions,
   CheckoutResult,
   CheckoutStatusResult,

@@ -28,9 +28,50 @@ export function isPendingAttemptId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value)
 }
 
-export function createPendingCheckout({ session, publicKey, environment, basePath }: NormalizedConfig) {
+function checkoutScope({ session, publicKey, environment, basePath }: NormalizedConfig): string {
   const scope = session === 'backend' ? `${publicKey}\n${basePath}` : publicKey
-  const key = `appactor:pending:${session}:${scopeHash(scope)}:${environment}`
+  return `${session}:${scopeHash(scope)}:${environment}`
+}
+
+const HISTORY_LIMIT = 50
+
+export function createCheckoutHistory(config: NormalizedConfig) {
+  const scope = checkoutScope(config)
+  const seen = new Set<string>()
+
+  return {
+    first(state: 'completed' | 'failed' | 'expired', attemptId: string): boolean {
+      const entry = `${state}:${attemptId}`
+      if (seen.has(entry)) return false
+      seen.add(entry)
+
+      // Re-read on each new ID so concurrent clients in this tab share the same history.
+      const key = `appactor:${state}:${scope}`
+      const storage = getSessionStorageSafe()
+      if (!storage) return true
+      let recent: string[] = []
+      try {
+        const parsed: unknown = JSON.parse(storage.getItem(key) ?? '[]')
+        if (Array.isArray(parsed)) recent = parsed.slice(-HISTORY_LIMIT).filter(isPendingAttemptId)
+      } catch {
+        // Replace a corrupt entry on the next successful write.
+      }
+      if (recent.includes(attemptId)) return false
+      try {
+        storage.setItem(key, JSON.stringify([...recent, attemptId].slice(-HISTORY_LIMIT)))
+      } catch {
+        // In-memory deduplication remains active when storage is blocked or full.
+      }
+      return true
+    },
+    clear() {
+      seen.clear()
+    },
+  }
+}
+
+export function createPendingCheckout(config: NormalizedConfig) {
+  const key = `appactor:pending:${checkoutScope(config)}`
   let memory: string | null = null
   let memoryOnly = false
 

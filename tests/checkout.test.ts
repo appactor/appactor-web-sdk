@@ -7,6 +7,7 @@ import {
   type BackendAppActorClient,
   type CheckoutAttempt,
   type CheckoutAttemptStatus,
+  type CheckoutEvent,
   type CustomerInfo,
   type WebPackage,
 } from '../src/index.js'
@@ -659,6 +660,124 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
   })
 })
 
+describe('onCheckoutEvent()', () => {
+  const config = { publicKey: 'pk_events', session: 'backend', environment: 'sandbox' } as const
+  const attemptId = 'att_events'
+  const checkout = { attemptId, url: 'https://checkout.stripe.com/pay' }
+
+  test('only new attempts start, with safe metadata and isolated listener errors', async () => {
+    let reused: boolean | undefined
+    const client = createAppActor({
+      ...config,
+      fetch: async (_, init) => jsonResponse(init?.method === 'POST'
+        ? { ...checkout, reused, guestSecret: 'private', sessionId: 'cs_test_123', customerEmail: 'a@b.com' }
+        : { ...makeAttempt('claimable', { attemptId }), guestSecret: 'private', portalUrl: 'https://example.com/private' }),
+    })
+    const events: CheckoutEvent[] = []
+    client.onCheckoutEvent(() => { throw new Error('subscriber failed') })
+    client.onCheckoutEvent(async () => { throw new Error('async subscriber failed') })
+    client.onCheckoutEvent(event => events.push(event))
+    await client.checkout(SAMPLE_PKG, { customerEmail: 'a@b.com', idempotencyKey: 'private' })
+    reused = true
+    await client.checkout(SAMPLE_PKG)
+    await client.resumeCheckout()
+    expect(events).toHaveLength(2)
+    expect(events[0]).toEqual({
+      type: 'checkout.started', attemptId, sessionMode: 'backend', reused: false, checkoutSessionId: 'cs_test_123',
+    })
+    expect(Object.isFrozen(events[0])).toBe(true)
+    expect(events[1]).toMatchObject({ type: 'checkout.completed', attemptId, status: { status: 'claimable' } })
+    expect(JSON.stringify(events)).not.toContain('private')
+  })
+
+  test('independently deduplicates terminal states and allows late payment after expiry', async () => {
+    let status: CheckoutAttemptStatus = 'failed'
+    const client = createAppActor({
+      ...config,
+      fetch: async url => jsonResponse(url.endsWith('/entitlements')
+        ? makeCustomerInfo()
+        : makeAttempt(status, { attemptId })),
+    })
+    const events: CheckoutEvent[] = []
+    client.onCheckoutEvent(event => events.push(event))
+    for (status of ['failed', 'expired', 'claimed'] as const) {
+      await Promise.all([client.resumeCheckout(attemptId), client.resumeCheckout(attemptId)])
+      await client.resumeCheckout(attemptId)
+    }
+    expect(events.map(event => event.type)).toEqual(['checkout.failed', 'checkout.expired', 'checkout.completed'])
+    expect(events.map(event => event.type !== 'checkout.started' && event.status.status))
+      .toEqual(['failed', 'expired', 'claimed'])
+  })
+
+  test('StrictMode cleanup, remount and unsubscribe during delivery respect registration lifetime', async () => {
+    const client = createAppActor({ ...config, fetch: async () => jsonResponse(checkout) })
+    const calls: string[] = []
+    const listener = () => { calls.push('mounted') }
+    const unmount = client.onCheckoutEvent(listener)
+    unmount()
+    const remountCleanup = client.onCheckoutEvent(listener)
+    unmount()
+    const removeFirst = client.onCheckoutEvent(() => {
+      calls.push('first')
+      removeSecond()
+      client.onCheckoutEvent(second)
+    })
+    const second = () => { calls.push('second') }
+    const removeSecond = client.onCheckoutEvent(second)
+    await client.checkout(SAMPLE_PKG)
+    expect(calls).toEqual(['mounted', 'first'])
+    remountCleanup()
+    removeFirst()
+    await client.checkout(SAMPLE_PKG)
+    expect(calls).toEqual(['mounted', 'first', 'second'])
+    client.destroy()
+    client.onCheckoutEvent(listener)
+    await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(calls).toHaveLength(3)
+  })
+
+  test('abort, destroy, validation errors and network timeouts never synthesize terminal events', async () => {
+    const events: CheckoutEvent[] = []
+    for (const action of ['abort', 'destroy'] as const) {
+      const controller = new AbortController()
+      const client = createAppActor({
+        ...config,
+        fetch: async () => {
+          if (action === 'abort') controller.abort()
+          else client.destroy()
+          return jsonResponse(makeAttempt('expired', { attemptId }))
+        },
+      })
+      client.onCheckoutEvent(event => events.push(event))
+      await expect(client.resumeCheckout(attemptId, { signal: controller.signal }))
+        .rejects.toMatchObject({ code: 'ABORTED' })
+    }
+
+    const client = createAppActor({
+      ...config, timeoutMs: 100,
+      fetch: async () => new Promise<Response>(() => {}),
+    })
+    client.onCheckoutEvent(event => events.push(event))
+    await expect(client.resumeCheckout('buyer@example.com')).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(client.checkout(SAMPLE_PKG)).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
+    expect(events).toEqual([])
+  })
+
+  test('destroy during customer refresh suppresses completion after the server confirmed claimed', async () => {
+    const client = createAppActor({
+      ...config,
+      fetch: async url => jsonResponse(url.endsWith('/entitlements')
+        ? makeCustomerInfo()
+        : makeAttempt('claimed', { attemptId })),
+    })
+    const events: CheckoutEvent[] = []
+    client.onCheckoutEvent(event => events.push(event))
+    client.onCustomerInfoChanged(() => client.destroy())
+    expect((await client.resumeCheckout(attemptId)).status).toBe('claimed')
+    expect(events).toEqual([])
+  })
+})
+
 describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
   for (const code of ['AUTH_REQUIRED', 'INVALID_IDENTITY_TOKEN', 'INVALID_API_KEY']) {
     test(`backend 401 ${code} only clears the snapshot for session failures`, async () => {
@@ -709,13 +828,15 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
       })
 
       await client.checkout(SAMPLE_PKG)
-      const result = await client.resumeCheckout(undefined, {
-        onUpdate(attempt) {
-          // @ts-expect-error simulate mutation of a readonly attempt by a JavaScript listener
-          attempt.offeringKey = 'mutated_by_listener'
-          updates.push(attempt)
-        },
+      client.onCheckoutEvent(event => {
+        if (event.type === 'checkout.started') return
+        updates.push(event.status)
+        // @ts-expect-error simulate mutation of a readonly attempt by a JavaScript listener
+        event.status.offeringKey = 'mutated_by_listener'
       })
+      const result = await client.resumeCheckout(undefined, {})
+      expect(Object.isFrozen(updates[0])).toBe(true)
+      expect(updates[0].offeringKey).toBe('example_web_sandbox')
 
       expect(urls).toEqual(
         status === 'claimed'
@@ -766,11 +887,10 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
       })
 
       await client.checkout(SAMPLE_PKG)
-      const result = await client.resumeCheckout({
-        onUpdate(attempt) {
-          updates.push(attempt.status)
-        },
+      client.onCheckoutEvent(event => {
+        if (event.type === 'checkout.pending') updates.push(event.status.status)
       })
+      const result = await client.resumeCheckout({})
 
       const sleepSchedule = [0, ...delays]
       const cumulativeDelayMs = sleepSchedule.reduce((sum, ms) => sum + ms, 0)
@@ -957,7 +1077,7 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
     }
   })
 
-  test('destroy() inside onUpdate stops further polling immediately with ABORTED', async () => {
+  test('destroy() inside checkout.pending stops further polling immediately with ABORTED', async () => {
     let calls = 0
     const client = createAppActor({
       publicKey: 'pk_sandbox_123',
@@ -965,17 +1085,20 @@ describe('resumeCheckout() polling, visibility pause, and abort safety', () => {
       session: 'backend',
       fetch: (async () => {
         calls += 1
-        return jsonResponse(makeAttempt('pending_payment', { attemptId: 'att_onupdate_destroy' }))
+        return jsonResponse(makeAttempt('pending_payment', { attemptId: 'att_pending_destroy' }))
       }) as unknown as typeof fetch,
     })
 
-    await expect(
-      client.resumeCheckout('att_onupdate_destroy', {
-        onUpdate() {
-          client.destroy()
-        },
-      }),
-    ).rejects.toMatchObject({ code: 'ABORTED', retryable: false })
+    const events: string[] = []
+    client.onCheckoutEvent(event => {
+      events.push(event.type)
+      client.destroy()
+    })
+    client.onCheckoutEvent(() => events.push('after destroy'))
+    await expect(client.resumeCheckout('att_pending_destroy')).rejects.toMatchObject({
+      code: 'ABORTED', retryable: false,
+    })
+    expect(events).toEqual(['checkout.pending'])
     expect(calls).toBe(1)
   })
 })

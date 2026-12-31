@@ -2,6 +2,7 @@ import type { NormalizedConfig } from '../config.js'
 import { createAbortedError } from './error-utils.js'
 import type { CustomerInfo, CustomerInfoListener } from '../types.js'
 import { createBillingRuntime, type BillingRuntime } from './billing.js'
+import { createCheckoutEvents } from './checkout-events.js'
 import { createHttpTransport, type HttpTransport } from './http.js'
 import { createPendingCheckout } from './session-storage.js'
 import {
@@ -80,6 +81,7 @@ export interface ClientCore {
   readonly http: HttpTransport
   readonly billing: BillingRuntime
   readonly pendingCheckout: ReturnType<typeof createPendingCheckout>
+  readonly checkoutEvents: ReturnType<typeof createCheckoutEvents>
   getEpoch(): number
   isDestroyed(): boolean
   isClockCalibrated(): boolean
@@ -135,6 +137,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
     http,
     billing: undefined as unknown as BillingRuntime,
     pendingCheckout: createPendingCheckout(config),
+    checkoutEvents: createCheckoutEvents(config),
 
     getEpoch(): number {
       return epoch
@@ -304,6 +307,7 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
         return
       }
       destroyed = true
+      core.checkoutEvents.destroy()
       core.pendingCheckout.destroy()
       epoch += 1
       customerInfo = null
