@@ -1,12 +1,14 @@
-import { DEFAULT_TIMEOUT_MS } from '../config.js'
 import { AppActorError, isAppActorError } from '../errors.js'
+import type { ClientCore } from './core.js'
+import { assertStillActive, combineAbortSignals, createAbortedError, isCancelled, raceAbort } from './shared.js'
 import {
-  createAbortedError,
   errorSource,
   extractRequestId,
   normalizeErrorResponse,
   normalizeThrownError,
 } from './error-utils.js'
+
+export const DEFAULT_TIMEOUT_MS = 15_000
 
 const authRequiredResponses = new WeakSet<AppActorError>()
 const requestCredentialsSupport = new WeakMap<typeof Request, boolean>()
@@ -38,75 +40,6 @@ function createTimeoutError(requestId: string | null): AppActorError {
     retryable: true,
     requestId,
   })
-}
-
-export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    promise.catch(() => {})
-    return Promise.reject(signal.reason ?? createAbortedError())
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      promise.catch(() => {})
-      reject(signal.reason ?? createAbortedError())
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(err)
-      },
-    )
-  })
-}
-
-export function isAuthRequiredResponse(err: AppActorError): boolean {
-  return authRequiredResponses.has(err)
-}
-
-export interface CombinedAbortSignal {
-  signal: AbortSignal
-  cleanup: () => void
-}
-
-export function combineAbortSignals(signals: ReadonlyArray<AbortSignal | undefined>): CombinedAbortSignal {
-  const active = signals.filter((s): s is AbortSignal => s !== undefined)
-  if (active.length === 1) {
-    return { signal: active[0], cleanup: () => {} }
-  }
-  for (const s of active) {
-    if (s.aborted) {
-      return { signal: s, cleanup: () => {} }
-    }
-  }
-  if (active.length === 0) {
-    return { signal: new AbortController().signal, cleanup: () => {} }
-  }
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
-    return { signal: AbortSignal.any(active), cleanup: () => {} }
-  }
-
-  const controller = new AbortController()
-  const listeners: Array<{ target: AbortSignal; handler: () => void }> = []
-  const cleanup = () => {
-    for (const { target, handler } of listeners) {
-      target.removeEventListener('abort', handler)
-    }
-    listeners.length = 0
-  }
-  for (const target of active) {
-    const handler = () => {
-      cleanup()
-      controller.abort(target.reason)
-    }
-    listeners.push({ target, handler })
-    target.addEventListener('abort', handler, { once: true })
-  }
-  return { signal: controller.signal, cleanup }
 }
 
 export function isJsonResponse(headers: Headers): boolean {
@@ -173,6 +106,33 @@ export interface HttpTransport {
   requestJson<T = unknown>(options: HttpRequestOptions): Promise<HttpResponse<T>>
 }
 
+export async function requestBackendJson<T>(
+  core: ClientCore,
+  requestEpoch: number,
+  requestSeq: number,
+  options: {
+    url: string
+    method: 'GET' | 'POST'
+    headers?: Record<string, string>
+    body?: unknown
+    signal?: AbortSignal
+  },
+  clearOnAuthRequired = true,
+): Promise<HttpResponse<T>> {
+  try {
+    return await core.http.requestJson<T>({
+      ...options,
+      credentials: 'same-origin',
+      csrf: true,
+    })
+  } catch (err) {
+    if (clearOnAuthRequired && isAppActorError(err) && authRequiredResponses.has(err)) {
+      core.clearCustomerInfo(requestEpoch, requestSeq, true)
+    }
+    throw err
+  }
+}
+
 function invokeFetch(
   customFetch: ((input: string, init?: RequestInit) => Promise<Response>) | undefined,
   url: string,
@@ -193,13 +153,11 @@ function invokeFetch(
 }
 
 export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
-  const { customFetch, activeControllers, epochAgnosticControllers, getEpoch, isDestroyed } = deps
+  const { customFetch, activeControllers, epochAgnosticControllers, getEpoch } = deps
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   const requestRaw = async (options: HttpRequestOptions): Promise<HttpRawResponse> => {
-    if (isDestroyed() || options.signal?.aborted) {
-      throw createAbortedError()
-    }
+    assertStillActive(deps, undefined, options.signal)
 
     const requestEpoch = getEpoch()
     const requestController = new AbortController()
@@ -214,10 +172,8 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
     let responseRequestId: string | null = null
 
     const isStale = () =>
-      isDestroyed() ||
-      (!options.ignoreEpoch && requestEpoch !== getEpoch()) ||
-      requestController.signal.aborted ||
-      Boolean(options.signal?.aborted)
+      isCancelled(deps, options.ignoreEpoch ? undefined : requestEpoch, options.signal) ||
+      requestController.signal.aborted
 
     const timeoutId = setTimeout(() => {
       if (!isStale()) {
@@ -278,7 +234,7 @@ export function createHttpTransport(deps: HttpTransportDeps): HttpTransport {
         const err = normalizeErrorResponse(response.status, parsedBody, response.headers)
         // Only an explicit BFF session failure can invalidate the backend cache.
         const code = errorSource(parsedBody)?.code
-        if (response.status === 401 && (code === 'AUTH_REQUIRED' || code === 'INVALID_IDENTITY_TOKEN')) {
+        if (err.status === 401 && (code === 'AUTH_REQUIRED' || code === 'INVALID_IDENTITY_TOKEN')) {
           authRequiredResponses.add(err)
         }
         throw err

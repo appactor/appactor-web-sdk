@@ -1,5 +1,5 @@
 import { AppActorError } from '../errors.js'
-import { createAbortedError, extractRequestId, normalizeErrorResponse } from './error-utils.js'
+import { extractRequestId, normalizeErrorResponse } from './error-utils.js'
 import type {
   AppActorEnvironment,
   RequestOptions,
@@ -9,13 +9,11 @@ import type {
 } from '../types.js'
 import type { ClientCore } from './core.js'
 import { parseJsonErrorBody, safeParseJson } from './http.js'
-import { sha256Hex, verifyCatalogResponse } from './signature.js'
+import { sha256Hex } from './crypto.js'
+import { assertStillActive, isPlainObject } from './shared.js'
+import { verifyCatalogResponse } from './signature.js'
 
 const VALID_BILLING_UNITS = new Set<string>(['day', 'week', 'month', 'year'])
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function invalidCatalogError(requestId: string | null, message: string): AppActorError {
   return new AppActorError({
@@ -163,15 +161,9 @@ function parseOfferingsEnvelope(
 
 export async function fetchWebOfferings(core: ClientCore, opts?: RequestOptions): Promise<WebOfferingsResult> {
   core.assertActive(opts?.signal)
-  const isCancelled = () => core.isDestroyed() || Boolean(opts?.signal?.aborted)
-  const assertStillCurrent = (requestId?: string | null) => {
-    if (isCancelled()) {
-      throw createAbortedError(requestId)
-    }
-  }
 
   const pkHash = await sha256Hex(core.config.publicKey)
-  assertStillCurrent()
+  assertStillActive(core, undefined, opts?.signal)
 
   const canonicalTarget = `/v1/public/catalog/${pkHash}/web/${core.config.environment}/offerings`
   const raw = await core.http.requestRaw({
@@ -184,7 +176,7 @@ export async function fetchWebOfferings(core: ClientCore, opts?: RequestOptions)
     ignoreEpoch: true,
   })
 
-  assertStillCurrent(raw.requestId)
+  assertStillActive(core, undefined, opts?.signal, raw.requestId)
   if (raw.status < 200 || raw.status >= 300) {
     const body = parseJsonErrorBody(raw.headers, raw.bytes)
     throw normalizeErrorResponse(raw.status, body, raw.headers, raw.requestId ?? undefined)
@@ -204,10 +196,10 @@ export async function fetchWebOfferings(core: ClientCore, opts?: RequestOptions)
       nowSeconds: core.getCalibratedNowSeconds(),
     })
   } catch (err) {
-    assertStillCurrent(raw.requestId)
+    assertStillActive(core, undefined, opts?.signal, raw.requestId)
     throw err
   }
-  assertStillCurrent(raw.requestId)
+  assertStillActive(core, undefined, opts?.signal, raw.requestId)
 
   let text: string
   try {

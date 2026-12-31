@@ -1,5 +1,6 @@
 import { AppActorError, isAppActorError } from '../errors.js'
 import type { AppActorErrorCode } from '../types.js'
+import { createAbortedError, isAbortError, isPlainObject } from './shared.js'
 
 const DEFAULT_RETRYABLE: Record<AppActorErrorCode, boolean> = {
   INVALID_API_KEY: false,
@@ -31,10 +32,6 @@ const DEFAULT_RETRYABLE: Record<AppActorErrorCode, boolean> = {
 
 const KNOWN_ERROR_CODES = new Set<string>(Object.keys(DEFAULT_RETRYABLE))
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isErrorCode(value: unknown): value is AppActorErrorCode {
   return typeof value === 'string' && KNOWN_ERROR_CODES.has(value)
 }
@@ -46,23 +43,6 @@ function nonEmptyString(value: unknown): string | undefined {
 const NUMERIC_RETRY_AFTER_RE = /^-?\d+(?:\.\d+)?$/
 const HTTP_DATE_SHAPE_RE =
   /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:\d{2}| \d) \d{2}:\d{2}:\d{2} \d{4})$/i
-
-export function createAbortedError(
-  requestId: string | null = null,
-  message = 'Request was aborted.',
-): AppActorError {
-  return new AppActorError({
-    code: 'ABORTED',
-    message,
-    retryable: false,
-    requestId,
-  })
-}
-
-export function isAbortError(err: unknown): boolean {
-  if (typeof err !== 'object' || err === null) return false
-  return (err as { name?: unknown }).name === 'AbortError'
-}
 
 export function parseErrorDetails(raw: unknown): Record<string, unknown> | undefined {
   if (raw === undefined || raw === null) return undefined
@@ -218,4 +198,22 @@ export function normalizeThrownError(err: unknown, requestId: string | null = nu
     },
     { cause: err },
   )
+}
+
+export function authRequiredError(
+  message = 'Authentication is required.',
+  requestId: string | null = null,
+  status?: number,
+): AppActorError {
+  return new AppActorError({
+    code: 'AUTH_REQUIRED',
+    message,
+    retryable: false,
+    requestId,
+    ...(status !== undefined ? { status } : {}),
+  })
+}
+
+export function isIdentityFailure(error: AppActorError): boolean {
+  return error.code === 'INVALID_IDENTITY_TOKEN' || error.code === 'AUTH_REQUIRED'
 }

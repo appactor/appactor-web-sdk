@@ -12,7 +12,7 @@ import {
   type WebPackage,
 } from '../src/index.js'
 import { DEFAULT_TIMEOUT_MS, validateConfig } from '../src/config.js'
-import { resumeCheckoutAttempt } from '../src/internal/checkout.js'
+import { resumeCheckoutAttempt } from '../src/internal/polling.js'
 import { createClientCore } from '../src/internal/core.js'
 
 const SAMPLE_PKG: WebPackage = {
@@ -433,7 +433,7 @@ describe('checkout(), createRedemptionLink(), getCustomerInfo(), createPortalSes
     core.onCustomerInfoChanged((info) => staleEvents.push(info))
 
     const pending = (async () => {
-      const { fetchCustomerInfo } = await import('../src/internal/checkout.js')
+      const { fetchCustomerInfo } = await import('../src/internal/customer.js')
       return fetchCustomerInfo(core)
     })()
     await Promise.resolve()

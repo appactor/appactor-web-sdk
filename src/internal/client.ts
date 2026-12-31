@@ -22,15 +22,11 @@ import type {
   WebPackage,
 } from '../types.js'
 import { fetchWebOfferings } from './catalog.js'
-import {
-  fetchCustomerInfo,
-  requestCustomerPortal,
-  requestGuestRedemptionEmail,
-  requestRedemptionLink,
-  resumeCheckoutAttempt,
-  startCheckout,
-} from './checkout.js'
+import { startCheckout } from './checkout.js'
 import { createClientCore } from './core.js'
+import { fetchCustomerInfo, requestCustomerPortal } from './customer.js'
+import { resumeCheckoutAttempt } from './polling.js'
+import { requestGuestRedemptionEmail, requestRedemptionLink } from './redemption.js'
 
 export type InternalAppActorConfig =
   | (BackendAppActorConfig & SigningKeyOverrides)

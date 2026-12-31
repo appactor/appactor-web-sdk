@@ -1,11 +1,11 @@
 import type { NormalizedConfig } from '../config.js'
-import { createAbortedError } from './error-utils.js'
 import type { CustomerInfo, CustomerInfoListener } from '../types.js'
 import { createBillingRuntime, type BillingRuntime } from './billing.js'
 import { createCheckoutEvents } from './checkout-events.js'
 import { createHttpTransport, type HttpTransport } from './http.js'
 import { createPendingCheckout } from './session-storage.js'
 import { createUtmStore } from './utm-storage.js'
+import { assertStillActive, createAbortedError, monotonicMs } from './shared.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
   MAX_PLAUSIBLE_TIMESTAMP,
@@ -14,16 +14,6 @@ import {
 
 const MAX_SLEEP_DRIFT_MS = 30_000
 const CLOCK_RECALIBRATION_DRIFT_SECONDS = 15
-
-function monotonicMs(): number {
-  if (typeof globalThis.performance?.now === 'function') {
-    const ms = globalThis.performance.now()
-    if (Number.isFinite(ms) && ms >= 0) {
-      return ms
-    }
-  }
-  return Date.now()
-}
 
 function createCustomerInfoSnapshot(info: CustomerInfo): CustomerInfo {
   return Object.freeze({
@@ -89,7 +79,7 @@ export interface ClientCore {
   isClockCalibrated(): boolean
   getCalibratedNowSeconds(): number
   calibrateClock(serverTimestampSec: number): boolean
-  assertActive(signal?: AbortSignal): void
+  assertActive(signal?: AbortSignal, expectedEpoch?: number, requestId?: string | null): void
   getCustomerInfoSnapshot(): CustomerInfo | null
   nextCustomerInfoSeq(): number
   commitCustomerInfo(info: CustomerInfo, requestEpoch: number, seq: number): boolean
@@ -204,13 +194,11 @@ export function createClientCore(config: NormalizedConfig): ClientCore {
       return true
     },
 
-    assertActive(signal?: AbortSignal): void {
+    assertActive(signal, expectedEpoch, requestId): void {
       if (destroyed) {
-        throw createAbortedError(null, 'AppActor client has been destroyed.')
+        throw createAbortedError(requestId, 'AppActor client has been destroyed.')
       }
-      if (signal?.aborted) {
-        throw createAbortedError()
-      }
+      assertStillActive(core, expectedEpoch, signal, requestId)
     },
 
     getCustomerInfoSnapshot(): CustomerInfo | null {
