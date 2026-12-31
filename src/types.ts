@@ -106,6 +106,27 @@ export interface CheckoutStatusResult extends CheckoutAttempt {
   readonly customerInfo?: CustomerInfo
 }
 
+/** Event snapshots omit portal URLs and mask customer and subscription identifiers. */
+export type CheckoutEvent =
+  | {
+      readonly type: 'checkout.started'
+      readonly attemptId: string
+      readonly sessionMode: AppActorSessionMode
+      readonly reused?: false
+      readonly checkoutSessionId?: string
+    }
+  | { readonly type: 'checkout.pending'; readonly attemptId: string; readonly status: CheckoutStatusResult }
+  | {
+      readonly type: 'checkout.completed'
+      readonly attemptId: string
+      readonly status: CheckoutStatusResult
+      readonly customerInfo?: CustomerInfo
+    }
+  | { readonly type: 'checkout.failed'; readonly attemptId: string; readonly status: CheckoutStatusResult }
+  | { readonly type: 'checkout.expired'; readonly attemptId: string; readonly status: CheckoutStatusResult }
+
+export type CheckoutEventListener = (event: CheckoutEvent) => void
+
 type CustomerStore = 'stripe' | 'apple' | 'google' | 'promotional'
 
 export interface CustomerEntitlement {
@@ -199,9 +220,7 @@ export interface BrowserCheckoutOptions extends BaseCheckoutOptions {
 
 export type CheckoutOptions = BackendCheckoutOptions | BrowserCheckoutOptions
 
-export interface ResumeCheckoutOptions extends RequestOptions {
-  onUpdate?: (attempt: CheckoutAttempt) => void
-}
+export type ResumeCheckoutOptions = RequestOptions
 
 export interface BackendRedemptionLinkOptions extends RequestOptions {
   regenerate?: boolean
@@ -234,6 +253,8 @@ export type PortalOptions = BackendPortalOptions | DirectPortalOptions
 export type CustomerInfoListener = (info: CustomerInfo | null) => void
 
 interface BaseAppActorClient {
+  /** Listens for checkout activity on this client and returns an unsubscribe function. */
+  onCheckoutEvent(listener: CheckoutEventListener): () => void
   /** Uses initialOfferings once unless forceRefresh is true. Otherwise fetches and verifies the signed catalog on each call. */
   getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult>
   /** Returns this tab's pending checkout ID, or null if none is available. */

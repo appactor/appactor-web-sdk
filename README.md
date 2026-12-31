@@ -217,11 +217,22 @@ async function recoverByEmail(email: string) {
 - `createRedemptionLink(attemptId, opts?)` — returns `{ url }` for a guest purchase redemption link (`BackendRedemptionLinkOptions` / `GuestRedemptionLinkOptions`; call only on explicit user action).
 - `requestRedemptionEmail(email, opts?)` — requests a guest activation email without requiring or minting a guest session in `guest` and `backend` modes. Returns `{ accepted: true }` when enabled. Backend mode requires the [BFF recovery route](./docs/backend-bff.md).
 - `getCustomerInfo(opts?)` — fetches entitlements. In `backend` mode, an explicit 401 with `AUTH_REQUIRED` or `INVALID_IDENTITY_TOKEN` clears the snapshot, including during `resumeCheckout()`. In `direct` mode these codes can trigger one forced token refresh. An unsigned direct 401 cannot clear the snapshot. `INVALID_API_KEY` never triggers a token refresh or clears the snapshot.
-- `getCustomerInfoSnapshot()` — returns the same deeply frozen `CustomerInfo` reference until replaced or cleared, or `null` when unavailable. Listeners receive that same snapshot (`backend` and `direct` modes).
+- `getCustomerInfoSnapshot()` — returns the same deeply frozen `CustomerInfo` reference until replaced or cleared, or `null` when unavailable. Customer info listeners receive that same snapshot (`backend` and `direct` modes).
 - `onCustomerInfoChanged(listener)` — subscribes to `(info: CustomerInfo | null) => void` (`backend` and `direct` modes).
 - `hasActiveEntitlement(info, entitlementKey)` — exported helper that checks active access and expiry as of `info.fetchedAt`. Missing snapshots return `false`. Fetch new customer info to check for changes.
 - `createPortalSession(opts?)` — returns `{ url }` for a Stripe Customer Portal session (`BackendPortalOptions` / `DirectPortalOptions`; `backend` and `direct` modes).
 - `destroy()` — aborts in-flight requests and clears listeners.
+
+### Checkout events
+
+Call `client.onCheckoutEvent(listener)` in any session mode before starting or resuming checkout. Call the returned unsubscribe function on cleanup. Each `CheckoutEvent` includes an `attemptId`.
+
+- `checkout.started` fires for a new attempt. Reusing a session skips this event.
+- `checkout.pending` fires on each confirmed `pending_payment` response.
+- `checkout.completed` fires once for `claimable` or `claimed`, including free trials. For a claimed account checkout, it waits for the customer refresh and includes `customerInfo` on success.
+- `checkout.failed` and `checkout.expired` require matching server statuses. A late payment can still complete an expired attempt.
+
+The SDK remembers the last 50 attempt IDs per terminal event in scoped tab storage to suppress repeats on reload. With storage blocked, deduplication lasts for the client lifetime. Event snapshots omit URLs and mask subscription and Stripe customer IDs. Use the `resumeCheckout()` result for the full details.
 
 ## Development
 

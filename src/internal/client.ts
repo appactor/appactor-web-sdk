@@ -4,6 +4,7 @@ import type {
   AppActorClientConfig,
   BackendAppActorClient,
   BackendAppActorConfig,
+  CheckoutEventListener,
   CheckoutOptions,
   CheckoutStatusResult,
   CustomerInfo,
@@ -41,6 +42,10 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   let seededOfferings = normalized.initialOfferings
 
   const base = {
+    onCheckoutEvent(listener: CheckoutEventListener): () => void {
+      return core.checkoutEvents.subscribe(listener)
+    },
+
     async getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult> {
       core.assertActive(opts?.signal)
       const seed = seededOfferings

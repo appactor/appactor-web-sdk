@@ -60,17 +60,14 @@ const appactor = createAppActor({
 const { currentOffering } = await appactor.getOfferings()
 const pkg = currentOffering?.packages[0]
 if (pkg) {
-  const { attemptId, url } = await appactor.checkout(pkg, {
+  const { url, storagePersisted } = await appactor.checkout(pkg, {
     successUrl: `${window.location.origin}/redeem`,
     cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
     utm: readUtmParams(),
   })
-  try {
-    sessionStorage.setItem('last_attempt_id', attemptId)
-  } catch {
-    // ignore blocked storage
+  if (storagePersisted || window.confirm('You may need email recovery after checkout. Continue?')) {
+    window.location.assign(url)
   }
-  window.location.assign(url)
 }
 ```
 
@@ -130,19 +127,18 @@ function renderAttempt(attempt: CheckoutAttempt) {
   }
 }
 
-let attemptId: string | null = null
-try {
-  attemptId = sessionStorage.getItem('last_attempt_id')
-} catch {
-  // ignore blocked storage
-}
+const attemptId = appactor.getPendingCheckoutAttemptId()
 if (attemptId) {
-  const attempt = await appactor.resumeCheckout(attemptId, {
-    onUpdate(next) {
-      console.log('status:', next.status)
-    },
+  const unsubscribe = appactor.onCheckoutEvent(event => {
+    if (event.attemptId === attemptId && event.type === 'checkout.pending') {
+      statusText.textContent = 'Payment processing'
+    }
   })
-  renderAttempt(attempt)
+  try {
+    renderAttempt(await appactor.resumeCheckout(attemptId))
+  } finally {
+    unsubscribe()
+  }
 }
 ```
 

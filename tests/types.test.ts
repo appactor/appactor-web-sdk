@@ -8,12 +8,16 @@ import {
   type BackendPortalOptions,
   type BackendRedemptionLinkOptions,
   type BrowserCheckoutOptions,
+  type CheckoutEvent,
+  type CheckoutEventListener,
   type CheckoutOptions,
+  type CheckoutStatusResult,
   type CustomerInfo,
   type DirectAppActorClient,
   type DirectPortalOptions,
   type GuestAppActorClient,
   type GuestRedemptionLinkOptions,
+  type ResumeCheckoutOptions,
   type WebPackage,
   type WebUtmParams,
 } from '../src/index.js'
@@ -52,6 +56,27 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   void _backendSession
   void _directSession
   void _guestSession
+
+  const listener: CheckoutEventListener = (event: CheckoutEvent) => {
+    // @ts-expect-error checkout events are readonly
+    event.attemptId = 'changed'
+    // @ts-expect-error credentials are not event metadata
+    void event.guestSecret
+    if (event.type === 'checkout.started') {
+      expectTypeOf(event.reused).toEqualTypeOf<false | undefined>()
+      // @ts-expect-error started events do not carry a poll result
+      void event.status
+    } else {
+      expectTypeOf(event.status).toEqualTypeOf<CheckoutStatusResult>()
+      if (event.type === 'checkout.completed') {
+        expectTypeOf(event.customerInfo).toEqualTypeOf<CustomerInfo | undefined>()
+      }
+    }
+  }
+  expectTypeOf<keyof ResumeCheckoutOptions>().toEqualTypeOf<'signal'>()
+  for (const client of [backend, direct, guest]) {
+    expectTypeOf(client.onCheckoutEvent(listener)).toEqualTypeOf<() => void>()
+  }
 
   // Plain fetch wrapper without Bun/Node `.preconnect` properties compiles cleanly
   const _wrappedFetchClient = createAppActor({

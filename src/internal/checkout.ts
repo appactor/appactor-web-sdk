@@ -660,6 +660,9 @@ function finishCheckout(
   }
   const url = requireValidUrl(data.url, 'url', requestId, core.config.environment)
   core.pendingCheckout.set(data.attemptId)
+  if (data.reused !== true) {
+    core.checkoutEvents.started(data.attemptId, data.checkoutSessionId ?? data.sessionId)
+  }
   return { attemptId: data.attemptId, url, reused: data.reused ?? false }
 }
 
@@ -772,9 +775,12 @@ export async function resumeCheckoutAttempt(
   assertSessionAllowed(core, 'resumeCheckout()', ['backend', 'direct', 'guest'])
   let pollEpoch = core.getEpoch()
   const implicit = optionsOnly || attemptIdOrOpts === undefined
-  const id = implicit ? core.pendingCheckout.get() : validateAttemptId(attemptIdOrOpts)
+  const id = implicit ? core.pendingCheckout.get() : attemptIdOrOpts
   if (id === null) {
     throw validationError('No pending checkout attemptId was found. Pass an explicit attemptId to resumeCheckout().')
+  }
+  if (!isPendingAttemptId(id)) {
+    throw validationError('attemptId must be a valid identifier.')
   }
   const encodedId = encodeURIComponent(id)
   const env = core.config.environment
@@ -841,11 +847,9 @@ export async function resumeCheckoutAttempt(
     if (latest.attemptId !== id) {
       throw validationError('Checkout attempt ID in response does not match requested attemptId.', requestId)
     }
-    if (latest.status !== 'pending_payment') core.pendingCheckout.clear(id)
-    if (opts?.onUpdate) {
-      opts.onUpdate({ ...latest })
-    }
     if (latest.status !== 'pending_payment') {
+      core.pendingCheckout.clear(id)
+      let customerInfo: CustomerInfo | undefined
       if (
         latest.status === 'claimed' &&
         (core.config.session === 'backend' || core.config.session === 'direct') &&
@@ -860,15 +864,18 @@ export async function resumeCheckoutAttempt(
           refreshController.abort(createAbortedError(null, 'Customer info refresh timed out.'))
         }, refreshTimeoutMs)
         try {
-          const customerInfo = await fetchCustomerInfo(core, { signal: combined.signal }).catch(() => undefined)
-          if (customerInfo) return { ...latest, customerInfo }
+          customerInfo = await fetchCustomerInfo(core, { signal: combined.signal }).catch(() => undefined)
         } finally {
           clearTimeout(timerId)
           combined.cleanup()
         }
       }
-      return latest
+      if (!core.isDestroyed() && !opts?.signal?.aborted && pollEpoch === core.getEpoch()) {
+        core.checkoutEvents.status(latest, customerInfo)
+      }
+      return customerInfo ? { ...latest, customerInfo } : latest
     }
+    core.checkoutEvents.status(latest)
     assertStillActive(core, pollEpoch, opts?.signal, requestId)
     if (i < CHECKOUT_POLL_DELAYS_MS.length - 1) {
       nextDelayMs = CHECKOUT_POLL_DELAYS_MS[i + 1]

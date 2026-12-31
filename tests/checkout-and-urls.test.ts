@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import { DEFAULT_TIMEOUT_MS, isLoopbackHost, validateConfig } from '../src/config.js'
 import { AppActorError, createAppActor, hasActiveEntitlement, isAppActorError } from '../src/index.js'
-import type { CheckoutAttempt, CustomerInfo, WebPackage } from '../src/types.js'
+import type { CheckoutAttempt, CheckoutEvent, CustomerInfo, WebPackage } from '../src/types.js'
 
 const SAMPLE_PKG: WebPackage = {
   offeringKey: 'example_web_sandbox',
@@ -129,7 +129,7 @@ describe('attemptId traversal guard and response identity check', () => {
     expect(calls).toBe(0)
   })
 
-  test('resumeCheckout() rejects mismatched attemptId from server before invoking onUpdate', async () => {
+  test('resumeCheckout() rejects mismatched attemptId from server before emitting an event', async () => {
     let updated = false
     const client = createAppActor({
       publicKey: 'pk_sandbox_123',
@@ -138,13 +138,8 @@ describe('attemptId traversal guard and response identity check', () => {
       fetch: (async () => jsonResponse(makeAttempt('att_other', 'claimable'))) as unknown as typeof fetch,
     })
 
-    await expect(
-      client.resumeCheckout('att_expected', {
-        onUpdate() {
-          updated = true
-        },
-      }),
-    ).rejects.toMatchObject({
+    client.onCheckoutEvent(() => { updated = true })
+    await expect(client.resumeCheckout('att_expected')).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
       retryable: false,
     })
@@ -152,7 +147,7 @@ describe('attemptId traversal guard and response identity check', () => {
   })
 })
 
-describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & waitForVisibleDelay', () => {
+describe('resumeCheckout() retry, customerInfo refresh, event re-entrancy & waitForVisibleDelay', () => {
   test('retries transient 503 and 429 without double-sleeping and clamps Retry-After to 8000ms', async () => {
     const timer = stubDelays()
     try {
@@ -224,9 +219,12 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
           return jsonResponse({ message: 'Still down' }, 503)
         }) as unknown as typeof fetch,
       })
+      const events: CheckoutEvent[] = []
+      failClient.onCheckoutEvent(event => events.push(event))
       await expect(failClient.resumeCheckout('att_down')).rejects.toMatchObject({
         code: 'SERVER_ERROR',
       })
+      expect(events).toEqual([])
       expect(failCalls).toBe(5)
       expect(timer.delays).toEqual([1000, 2000, 4000, 8000])
     } finally {
@@ -253,7 +251,18 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
     })
     client.onCustomerInfoChanged((next) => events.push(next))
 
+    const completed: CheckoutEvent[] = []
+    const snapshots: Array<CustomerInfo | null> = []
+    client.onCheckoutEvent(event => {
+      completed.push(event)
+      snapshots.push(client.getCustomerInfoSnapshot())
+    })
     const attempt = await client.resumeCheckout('att_claimed')
+    expect(completed).toEqual([{
+      type: 'checkout.completed', attemptId: 'att_claimed', status: attempt, customerInfo: info,
+    }])
+    expect(snapshots).toEqual([info])
+    expect(snapshots[0]).toBe(attempt.customerInfo!)
     expect(attempt.status).toBe('claimed')
     expect(attempt.customerInfo).toBe(client.getCustomerInfoSnapshot()!)
     expect(seen).toEqual(['/api/billing/checkout/att_claimed', '/api/billing/entitlements'])
@@ -273,12 +282,17 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
         return jsonResponse(makeAttempt('att_claimed_fail', 'claimed'))
       }) as typeof fetch,
     })
+    const failedRefreshEvents: CheckoutEvent[] = []
+    failingRefreshClient.onCheckoutEvent(event => failedRefreshEvents.push(event))
     const failedRefresh = await failingRefreshClient.resumeCheckout('att_claimed_fail')
+    expect(failedRefreshEvents).toEqual([{
+      type: 'checkout.completed', attemptId: 'att_claimed_fail', status: failedRefresh,
+    }])
     expect(failedRefresh.status).toBe('claimed')
     expect(failedRefresh).not.toHaveProperty('customerInfo')
   })
 
-  test('destroy() or abort inside onUpdate on terminal state returns latest cleanly', async () => {
+  test('destroy() or abort inside checkout.completed returns latest cleanly', async () => {
     for (const status of ['claimable', 'claimed'] as const) {
       let entCalls = 0
       const client = createAppActor({
@@ -293,13 +307,16 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
         }) as typeof fetch,
       })
 
-      const result = await client.resumeCheckout('att_term', {
-        onUpdate() {
-          client.destroy()
-        },
+      const delivered: string[] = []
+      client.onCheckoutEvent(event => {
+        delivered.push(event.type)
+        client.destroy()
       })
+      client.onCheckoutEvent(() => delivered.push('after destroy'))
+      const result = await client.resumeCheckout('att_term')
+      expect(delivered).toEqual(['checkout.completed'])
       expect(result.status).toBe(status)
-      expect(entCalls).toBe(0)
+      expect(entCalls).toBe(status === 'claimed' ? 1 : 0)
     }
 
     const controller = new AbortController()
@@ -309,12 +326,9 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
       session: 'backend',
       fetch: (async () => jsonResponse(makeAttempt('att_term_abort', 'claimable'))) as unknown as typeof fetch,
     })
-    const res = await clientAbort.resumeCheckout('att_term_abort', {
-      signal: controller.signal,
-      onUpdate() {
-        controller.abort()
-      },
-    })
+    clientAbort.onCheckoutEvent(() => controller.abort())
+    const res = await clientAbort.resumeCheckout('att_term_abort', { signal: controller.signal })
+    expect(controller.signal.aborted).toBe(true)
     expect(res.status).toBe('claimable')
   })
 
