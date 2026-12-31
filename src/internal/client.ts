@@ -56,6 +56,11 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       return core.pendingCheckout.get()
     },
 
+    clearPendingCheckout(): void {
+      if (core.isDestroyed()) return
+      core.pendingCheckout.clear()
+    },
+
     mountCheckout(pkg: WebPackage, opts: MountCheckoutOptions) {
       return mountCheckout(core, pkg, opts)
     },

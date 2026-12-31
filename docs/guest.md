@@ -38,11 +38,11 @@ Under **Dashboard → App → Stripe policies → Web checkout**, configure thes
     - **Production** (**Allowed redirect URLs**):
       - `successUrl`: `https://example.com/redeem`
       - `cancelUrl`: `https://example.com/pricing?checkout=cancelled`
-      - `bounceBaseUrl`: `https://example.com/redeem`
+      - `bounceBaseUrl`: `https://go.example.com/redeem`
     - **Sandbox** (**Allowed redirect URLs**):
       - `successUrl`: `http://localhost:3000/redeem`
       - `cancelUrl`: `http://localhost:3000/pricing?checkout=cancelled`
-      - `bounceBaseUrl`: `http://localhost:3000/redeem`
+      - `bounceBaseUrl`: `http://go.localhost:3000/redeem`
 - **Customer portal URL** (`Customer portal URL (Production)` / `Customer portal URL (Sandbox)`) — optional permanent Stripe Customer Portal login link returned on `attempt.portalUrl` from `resumeCheckout()`.
 - **Guest activation link URL** (`Guest activation link URL (Production)` / `Guest activation link URL (Sandbox)`) — optional URL whose origin matches an entry in **Allowed redirect URLs**. Required to enable `requestRedemptionEmail(email)`; when left unset, recovery requests fail with `GUEST_RECOVERY_DISABLED`.
 
@@ -123,7 +123,7 @@ Call the returned `dispose()` on teardown. Inline completion triggers automatic 
 
 ## 3. Resume Checkout & Show Portal / Redemption Action
 
-Call `handleCheckoutReturn()` on `/redeem`. Use the result of `resumeCheckout()` for the full status and portal URL. [Checkout events](../README.md#checkout-events) omit URLs. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so `/redeem` reloads and App Store round-trips still resume; terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. Use the returned `attempt.attemptId` for redemption.
+Call `handleCheckoutReturn()` on `/redeem`. Use the result of `resumeCheckout()` for the full status and portal URL. [Checkout events](../README.md#checkout-events) omit URLs. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so `/redeem` reloads and App Store round-trips still resume; terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. A `404 NOT_FOUND` response also clears the matching pending ID, and `clearPendingCheckout()` clears it manually (for example if the buyer abandons a `pending_payment` attempt whose `stripeSessionStatus === 'open'`). Use the returned `attempt.attemptId` for redemption.
 
 ```ts
 export async function handleCheckoutReturn(
@@ -168,7 +168,8 @@ export async function handleCheckoutReturn(
 }
 
 async function redeem(attemptId: string) {
-  const bounceBaseUrl = `${window.location.origin}/redeem`
+  // Use a dedicated allowlisted subdomain (e.g. go.example.com) so iOS Safari opens Universal Links.
+  const bounceBaseUrl = 'https://go.example.com/redeem'
   try {
     const { url } = await appactor.createRedemptionLink(attemptId, { bounceBaseUrl })
     window.location.assign(url)
