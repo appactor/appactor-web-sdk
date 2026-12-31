@@ -87,7 +87,16 @@ function checkCompileTimeTypes(pkg: WebPackage) {
   })
   void _wrappedFetchClient
 
-  // Guest omits personal/entitlement/portal methods
+  // Guest omits personal/entitlement/portal methods and removed UTM storage methods
+  // @ts-expect-error captureUtm was removed
+  void guest.captureUtm
+  // @ts-expect-error getUtm was removed
+  void guest.getUtm
+  // @ts-expect-error clearUtm was removed
+  void guest.clearUtm
+  // @ts-expect-error utm only accepts boolean
+  const _badUtmConfig: AppActorClientConfig = { publicKey: 'pk_sandbox_types', environment: 'sandbox', session: 'guest', utm: {} }
+  void _badUtmConfig
   // @ts-expect-error guest client does not expose getCustomerInfo
   void guest.getCustomerInfo
   // @ts-expect-error guest client does not expose getCustomerInfoSnapshot

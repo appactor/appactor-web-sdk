@@ -48,7 +48,6 @@ const appactor = createAppActor({
   publicKey: 'pk_...',
   environment: 'sandbox',
   session: 'direct',
-  utm: true,
   getToken: async ({ forceRefresh }) => {
     return (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null
   },
@@ -63,7 +62,7 @@ const unsubscribe = appactor.onCheckoutEvent(event => {
 
 The SDK can call `getToken({ forceRefresh: true })` once after an identity challenge. An `INVALID_API_KEY` error means you should check the Web app key. It does not trigger token refresh.
 
-The example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or supply `utm: { canCollect: () => hasConsent() }` with your consent callback. Use `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
+[Automatic UTM attribution](../README.md#automatic-utm-attribution) is enabled by default and reads `window.location.search` directly at checkout without writing to browser storage or cookies. Set `utm: false` to disable automatic reading. For multi-page flows, extract parameters with `readUtmParams()` and pass them via `opts.utm`, or pass `opts.utm: null` to suppress attribution for a single checkout.
 
 ## 3. Checkout, Return Page, Entitlements & Portal
 

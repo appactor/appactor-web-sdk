@@ -48,7 +48,7 @@ Under **Dashboard → App → Stripe policies → Web checkout**, configure thes
 
 ## 2. Initialize & Start Guest Checkout
 
-Use the same client configuration on the pricing and return pages. Call `startGuestCheckout()` from a buy button. This example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or use `canCollect` to check consent. Call `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
+Use the same client configuration on the pricing and return pages. Call `startGuestCheckout()` from a buy button. [Automatic UTM attribution](../README.md#automatic-utm-attribution) is enabled by default and reads `window.location.search` directly at checkout without writing to browser storage or cookies. Set `utm: false` to disable automatic reading. For multi-page flows, extract parameters with `readUtmParams()` and pass them via `opts.utm`, or pass `opts.utm: null` to suppress attribution for a single checkout.
 
 ```ts
 import { createAppActor, isAppActorError, type CheckoutStatusResult } from '@appactor/web'
@@ -57,7 +57,6 @@ const appactor = createAppActor({
   publicKey: 'pk_...',
   environment: 'sandbox',
   session: 'guest',
-  utm: true,
 })
 
 export async function startGuestCheckout() {
@@ -124,7 +123,7 @@ Call the returned `dispose()` on teardown. Inline completion triggers automatic 
 
 ## 3. Resume Checkout & Show Portal / Redemption Action
 
-Call `handleCheckoutReturn()` on `/redeem`. Use the result of `resumeCheckout()` for the full status and portal URL. [Checkout events](../README.md#checkout-events) omit URLs. Once the status leaves `pending_payment`, the SDK clears the matching pending ID. Use the returned `attempt.attemptId` for redemption.
+Call `handleCheckoutReturn()` on `/redeem`. Use the result of `resumeCheckout()` for the full status and portal URL. [Checkout events](../README.md#checkout-events) omit URLs. A `claimable` attempt with `redemptionEligible: true` keeps the pending ID so `/redeem` reloads and App Store round-trips still resume; terminal statuses (`claimed`, `failed`, `expired`) and `claimable` with `redemptionEligible: false` clear the matching pending ID. Use the returned `attempt.attemptId` for redemption.
 
 ```ts
 export async function handleCheckoutReturn(
