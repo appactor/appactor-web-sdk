@@ -9,7 +9,7 @@ export class AppActorError extends Error implements AppActorErrorShape {
   readonly requestId: string | null
   readonly status?: number
   readonly retryAfterMs?: number
-  readonly details?: Record<string, unknown>
+  readonly details?: AppActorErrorShape['details']
 
   constructor(shape: AppActorErrorShape, options?: { cause?: unknown }) {
     if (options !== undefined) {
@@ -35,22 +35,15 @@ export class AppActorError extends Error implements AppActorErrorShape {
   }
 
   toJSON(): AppActorErrorShape {
-    const out: AppActorErrorShape = {
+    return {
       code: this.code,
       message: this.message,
       retryable: this.retryable,
       requestId: this.requestId,
+      ...(this.status !== undefined ? { status: this.status } : {}),
+      ...(this.retryAfterMs !== undefined ? { retryAfterMs: this.retryAfterMs } : {}),
+      ...(this.details !== undefined ? { details: this.details } : {}),
     }
-    if (this.status !== undefined) {
-      out.status = this.status
-    }
-    if (this.retryAfterMs !== undefined) {
-      out.retryAfterMs = this.retryAfterMs
-    }
-    if (this.details !== undefined) {
-      out.details = this.details
-    }
-    return out
   }
 }
 

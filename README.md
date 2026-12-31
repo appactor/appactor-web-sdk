@@ -12,9 +12,9 @@ npm install @appactor/web
 
 | Mode | Auth Model | Endpoints | Client Type |
 | --- | --- | --- | --- |
-| `backend` | Merchant BFF (`sk_` server-side only) | `/api/billing/*` → `/v1/web/*` | `BackendAppActorClient` — catalog, checkout, redemption links, entitlements, portal (`requestRedemptionEmail` is `guest`-only). |
-| `direct` | BYO-JWT (`pk_` + provider JWT via `getToken()`) | `/v1/billing/me/*` | `DirectAppActorClient` — catalog, checkout, entitlements, portal (no `createRedemptionLink` or `requestRedemptionEmail`). |
-| `guest` | No-login `pk_` + per-tab guest session | `/v1/billing/guest/*` | `GuestAppActorClient` — catalog, checkout, redemption links, email recovery (`requestRedemptionEmail`), and `attempt.portalUrl` (no entitlements or `openCustomerPortal`). |
+| `backend` | Merchant BFF (`sk_` server-side only) | `/api/billing/*` → `/v1/web/*` | `BackendAppActorClient` — catalog, checkout, redemption links, email recovery, entitlements, portal. |
+| `direct` | BYO-JWT (`getToken()` returns a JWT, or `null` or `undefined` when signed out) | `/v1/billing/me/*` | `DirectAppActorClient` — catalog, checkout, entitlements, portal (no `createRedemptionLink` or `requestRedemptionEmail`). |
+| `guest` | No-login `pk_` + per-tab guest session | `/v1/billing/guest/*` | `GuestAppActorClient` — catalog, checkout, redemption links, email recovery (`requestRedemptionEmail`), and `attempt.portalUrl` (no entitlements or `createPortalSession`). |
 
 > **Security invariant:** No raw `pk_ + appUserId` web checkout mode exists. Unauthenticated browser purchases use `guest`, authenticated browser purchases use `direct` (verified provider JWT), and merchant servers use `backend` (`sk_`).
 
@@ -23,7 +23,7 @@ npm install @appactor/web
 ### `backend` mode (Merchant BFF)
 
 ```ts
-import { createAppActor, formatPackagePrice, readUtmParams } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, formatPackagePrice, readUtmParams } from '@appactor/web'
 
 const appactor = createAppActor({
   publicKey: 'pk_sandbox_...',
@@ -51,14 +51,14 @@ if (pkg) {
   const attempt = await appactor.resumeCheckout(attemptId)
   if (attempt.redemptionEligible) {
     // Only trigger createRedemptionLink() from an explicit user click.
-    const { redemptionUrl } = await appactor.createRedemptionLink(attemptId)
-    console.log(redemptionUrl)
+    const { url } = await appactor.createRedemptionLink(attemptId)
+    window.location.assign(url)
   }
 }
 
 const info = await appactor.getCustomerInfo()
-const isPremium = appactor.hasEntitlement('premium', info)
-const { url: portalUrl } = await appactor.openCustomerPortal({ locale: 'en' })
+const isPremium = hasActiveEntitlement(info, 'premium')
+const { url: portalUrl } = await appactor.createPortalSession({ locale: 'en' })
 console.log({ isPremium, portalUrl })
 
 appactor.destroy()
@@ -67,7 +67,7 @@ appactor.destroy()
 ### `direct` mode (BYO-JWT)
 
 ```ts
-import { createAppActor, formatPackagePrice, isAppActorError, readUtmParams } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, formatPackagePrice, isAppActorError, readUtmParams } from '@appactor/web'
 
 // Replace with your auth provider's token getter (Firebase, Supabase, Clerk, or Custom OIDC).
 async function getToken({ forceRefresh }: { forceRefresh: boolean }): Promise<string | null> {
@@ -83,7 +83,7 @@ const appactor = createAppActor({
 })
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
-  console.log('premium:', appactor.hasEntitlement('premium', info))
+  console.log('premium:', hasActiveEntitlement(info, 'premium'))
 })
 
 try {
@@ -107,8 +107,8 @@ try {
   }
 
   const info = await appactor.getCustomerInfo()
-  if (appactor.hasEntitlement('premium', info)) {
-    const { url: portalUrl } = await appactor.openCustomerPortal({
+  if (hasActiveEntitlement(info, 'premium')) {
+    const { url: portalUrl } = await appactor.createPortalSession({
       returnUrl: `${window.location.origin}/account`,
       locale: 'en',
     })
@@ -175,10 +175,10 @@ async function handleCheckoutReturn(redeemButton: HTMLButtonElement) {
   }
   if (attempt.redemptionEligible) {
     redeemButton.addEventListener('click', async () => {
-      const { redemptionUrl } = await appactor.createRedemptionLink(attempt.attemptId, {
+      const { url } = await appactor.createRedemptionLink(attempt.attemptId, {
         bounceBaseUrl: `${window.location.origin}/redeem`,
       })
-      window.location.assign(redemptionUrl)
+      window.location.assign(url)
     })
   }
 }
@@ -222,17 +222,17 @@ async function recoverByEmail(email: string) {
 - `formatPackagePrice(pkg, locale?)` — formats `amountMicros` and `currency` using `Intl.NumberFormat`.
 - `readUtmParams(search?)` — pure opt-in helper reading `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, and `utm_term` (trimmed, empty omitted, capped at 200 chars; returns `undefined` if none match).
 - `AppActorError`, `isAppActorError(err)` — normalized error class and cross-realm type guard. `requestId` is the server request ID or `null` when absent. HTTP 5xx errors default to `SERVER_ERROR`. Connection failures and timeouts use `NETWORK_ERROR`.
-- `WebPackage` fields — includes `productType` (`'subscription' | 'non_consumable'`), `trialPeriodDays` (`number | null`), and `allowPromotionCodes` (`boolean`), defaulting safely for older cached catalogs.
-- `getOfferings(opts?)` — fetches and verifies the signed web catalog (`forceRefresh` only bypasses the one-shot `initialOfferings` seed; there is no client-side catalog cache).
-- `checkout(pkg, opts?)` — creates a Stripe Checkout session with session-discriminated options (`BackendCheckoutOptions`, `DirectCheckoutOptions`, `GuestCheckoutOptions`; supports optional `customerEmail`, `locale`, `idempotencyKey`, and `utm`).
+- `WebPackage` fields — includes `productType` (`'subscription' | 'non_consumable'`), `trialPeriodDays` (`number | null`), and `allowPromotionCodes` (`boolean`), with defaults for omitted metadata.
+- `getOfferings(opts?)` — uses `initialOfferings` once if supplied. Pass `{ forceRefresh: true }` to discard that seed. Every call without a seed fetches and verifies the signed catalog.
+- `checkout(pkg, opts?)` — creates a Stripe Checkout session with session-discriminated options (`BackendCheckoutOptions`, `BrowserCheckoutOptions` for direct and guest; supports optional `customerEmail`, `locale`, `idempotencyKey`, and `utm`).
 - `resumeCheckout(attemptId, opts?)` — polls checkout status with visibility-aware backoff (`retryAfterMs` is a hint for caller-driven follow-up polling; `portalUrl` is returned on guest status reads when configured).
-- `createRedemptionLink(attemptId, opts?)` — generates a guest purchase redemption link (`BackendRedemptionLinkOptions` / `GuestRedemptionLinkOptions`; call only on explicit user action).
-- `requestRedemptionEmail(email, opts?)` — requests a guest activation email without requiring or minting a guest session (`guest` mode only; returns `{ accepted: true }` or throws `GUEST_RECOVERY_DISABLED`).
+- `createRedemptionLink(attemptId, opts?)` — returns `{ url }` for a guest purchase redemption link (`BackendRedemptionLinkOptions` / `GuestRedemptionLinkOptions`; call only on explicit user action).
+- `requestRedemptionEmail(email, opts?)` — requests a guest activation email without requiring or minting a guest session in `guest` and `backend` modes. Returns `{ accepted: true }` when enabled. Backend mode requires the [BFF recovery route](./docs/backend-bff.md).
 - `getCustomerInfo(opts?)` — fetches entitlements. In `backend` mode an explicit `401 AUTH_REQUIRED` clears the snapshot. In `direct` mode a 401 with `INVALID_IDENTITY_TOKEN` or `AUTH_REQUIRED` can trigger one forced token refresh. An unsigned 401 cannot clear the snapshot, and `INVALID_API_KEY` never triggers a token refresh.
 - `getCustomerInfoSnapshot()` — returns a cloned cached `CustomerInfo` snapshot or `null` (`backend` and `direct` modes).
 - `onCustomerInfoChanged(listener)` — subscribes to `(info: CustomerInfo | null) => void` (`backend` and `direct` modes).
-- `hasEntitlement(key, info?)` — checks whether an entitlement is active (`backend` and `direct` modes).
-- `openCustomerPortal(opts?)` — creates a Stripe Customer Portal session URL (`BackendPortalOptions` / `DirectPortalOptions`; `backend` and `direct` modes).
+- `hasActiveEntitlement(info, entitlementKey)` — exported helper that checks active access and expiry as of `info.fetchedAt`. Missing snapshots return `false`. Fetch new customer info to check for changes.
+- `createPortalSession(opts?)` — returns `{ url }` for a Stripe Customer Portal session (`BackendPortalOptions` / `DirectPortalOptions`; `backend` and `direct` modes).
 - `destroy()` — aborts in-flight requests and clears listeners.
 
 ## Development

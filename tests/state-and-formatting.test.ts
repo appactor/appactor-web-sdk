@@ -1,7 +1,8 @@
-import { describe, expect, spyOn, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import {
   AppActorError,
   createAppActor,
+  hasActiveEntitlement,
   formatPackagePrice,
   isAppActorError,
   readUtmParams,
@@ -105,17 +106,19 @@ describe('sound discriminated client surface', () => {
     expect('getCustomerInfo' in backend).toBe(true)
     expect('getCustomerInfoSnapshot' in backend).toBe(true)
     expect('onCustomerInfoChanged' in backend).toBe(true)
-    expect('hasEntitlement' in backend).toBe(true)
-    expect('openCustomerPortal' in backend).toBe(true)
-    expect('requestRedemptionEmail' in backend).toBe(false)
+    expect('hasEntitlement' in backend).toBe(false)
+    expect('openCustomerPortal' in backend).toBe(false)
+    expect('createPortalSession' in backend).toBe(true)
+    expect('requestRedemptionEmail' in backend).toBe(true)
     expect(unionNarrowing(backend)).toBe('function')
 
     expect(direct.session).toBe('direct')
     expect('getCustomerInfo' in direct).toBe(true)
     expect('getCustomerInfoSnapshot' in direct).toBe(true)
     expect('onCustomerInfoChanged' in direct).toBe(true)
-    expect('hasEntitlement' in direct).toBe(true)
-    expect('openCustomerPortal' in direct).toBe(true)
+    expect('hasEntitlement' in direct).toBe(false)
+    expect('openCustomerPortal' in direct).toBe(false)
+    expect('createPortalSession' in direct).toBe(true)
     expect('createRedemptionLink' in direct).toBe(false)
     expect('requestRedemptionEmail' in direct).toBe(false)
     expect(unionNarrowing(direct)).toBe('function')
@@ -127,7 +130,7 @@ describe('sound discriminated client surface', () => {
     expect('getCustomerInfoSnapshot' in guest).toBe(false)
     expect('onCustomerInfoChanged' in guest).toBe(false)
     expect('hasEntitlement' in guest).toBe(false)
-    expect('openCustomerPortal' in guest).toBe(false)
+    expect('createPortalSession' in guest).toBe(false)
     expect(unionNarrowing(guest)).toBe('function')
   })
 })
@@ -149,7 +152,9 @@ describe('seed deep-cloning and structural validation', () => {
     })
 
     // Mutate caller seed after createAppActor()
+    // @ts-expect-error simulate a JavaScript caller mutating the seed
     sharedSeed.currentOffering!.packages[0].entitlementKeys.push('mutated_after_create')
+    // @ts-expect-error package fields are readonly
     sharedSeed.offerings[0].packages[0].displayName = 'Mutated'
 
     const resA = await clientA.getOfferings()
@@ -157,6 +162,7 @@ describe('seed deep-cloning and structural validation', () => {
     expect(resA.offerings[0].packages[0].displayName).toBe('Yearly')
 
     // Mutate returned snapshot from clientA
+    // @ts-expect-error entitlement keys are readonly
     resA.currentOffering!.packages[0].entitlementKeys.push('mutated_after_get')
     const resB = await clientB.getOfferings()
     expect(resB.currentOffering?.packages[0].entitlementKeys).toEqual(['premium'])
@@ -213,6 +219,8 @@ describe('seed deep-cloning and structural validation', () => {
 
     const badCustomerInfos: unknown[] = [
       'not-an-object',
+      { ...makeCustomerInfo(), accessStatus: 'unknown' },
+      { ...makeCustomerInfo(), entitlements: [{ ...makeCustomerInfo().entitlements[0], store: 'invalid' }] },
       { environment: 'sandbox', accessStatus: 'bogus', fetchedAt: '2026-12-30T18:00:00.000Z', entitlements: [], subscriptions: [] },
       { environment: 'sandbox', accessStatus: 'active', fetchedAt: '', entitlements: [], subscriptions: [] },
       { environment: 'sandbox', accessStatus: 'active', fetchedAt: '2026-12-30T18:00:00.000Z', entitlements: [null], subscriptions: [] },
@@ -231,7 +239,7 @@ describe('seed deep-cloning and structural validation', () => {
   })
 })
 
-describe('destroy(), listener safety & monotonic hasEntitlement()', () => {
+describe('destroy(), listener safety and entitlement snapshots', () => {
   test('destroy() clears cached snapshot and re-entrant destroy() in listener rejects getCustomerInfo() with ABORTED', async () => {
     const info = makeCustomerInfo()
     const client = createAppActor({
@@ -255,7 +263,7 @@ describe('destroy(), listener safety & monotonic hasEntitlement()', () => {
       retryable: false,
     })
     expect(client.getCustomerInfoSnapshot()).toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(false)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(false)
   })
 
   test('mid-emission unsubscribe() prevents the removed listener from firing in the same tick', () => {
@@ -293,217 +301,37 @@ describe('destroy(), listener safety & monotonic hasEntitlement()', () => {
     expect(calls).toEqual(['first', 'clear_first'])
   })
 
-  test('hasEntitlement() expires cached willRenew:false entitlements monotonically while keeping willRenew:true active', () => {
-    let monoMs = 1_000
-    const perfSpy = spyOn(globalThis.performance, 'now').mockImplementation(() => monoMs)
-    // Skew wall clock far into the future to prove monotonic anchor ignores bad device clocks.
-    const dateSpy = spyOn(Date, 'now').mockImplementation(() => Date.parse('2099-01-01T00:00:00.000Z'))
-
-    try {
-      const seed = makeCustomerInfo({
-        fetchedAt: '2026-12-30T18:00:00.000Z',
-        entitlements: [
-          {
-            key: 'cancelled_pro',
-            isActive: true,
-            status: 'active',
-            store: 'stripe',
-            productId: 'prod_1',
-            expiresAt: '2026-12-30T18:00:10.000Z',
-            willRenew: false,
-          },
-          {
-            key: 'renewing_pro',
-            isActive: true,
-            status: 'active',
-            store: 'stripe',
-            productId: 'prod_2',
-            expiresAt: '2026-12-30T18:00:10.000Z',
-            willRenew: true,
-          },
-        ],
-      })
-      const client = createAppActor({
-        publicKey: 'pk_sandbox_ent_exp',
-        environment: 'sandbox',
-        session: 'backend',
-        initialCustomerInfo: seed,
-      })
-
-      expect(client.hasEntitlement('cancelled_pro')).toBe(true)
-      expect(client.hasEntitlement('renewing_pro')).toBe(true)
-
-      monoMs = 10_999
-      expect(client.hasEntitlement('cancelled_pro')).toBe(true)
-
-      monoMs = 11_000
-      expect(client.hasEntitlement('cancelled_pro')).toBe(false)
-      expect(client.hasEntitlement('renewing_pro')).toBe(true)
-
-      // Caller-supplied snapshot remains strictly server-authoritative
-      expect(client.hasEntitlement('cancelled_pro', seed)).toBe(true)
-    } finally {
-      perfSpy.mockRestore()
-      dateSpy.mockRestore()
+  test('hasActiveEntitlement checks active access and expiry at the server snapshot time', () => {
+    const info = makeCustomerInfo()
+    const entitlement = info.entitlements[0]
+    expect(hasActiveEntitlement(undefined, 'premium')).toBe(false)
+    expect(hasActiveEntitlement(null, 'premium')).toBe(false)
+    expect(hasActiveEntitlement(info, '')).toBe(false)
+    expect(hasActiveEntitlement(info, 'missing')).toBe(false)
+    expect(hasActiveEntitlement({ ...info, accessStatus: 'inactive' }, 'premium')).toBe(false)
+    expect(hasActiveEntitlement({ ...info, entitlements: [{ ...entitlement, isActive: false }] }, 'premium')).toBe(false)
+    expect(hasActiveEntitlement(info, 'premium')).toBe(true)
+    for (const expiresAt of [info.fetchedAt, '2026-12-30T17:59:59Z', 'invalid']) {
+      const expired = { ...entitlement, expiresAt, willRenew: true }
+      expect(hasActiveEntitlement({ ...info, entitlements: [expired] }, 'premium')).toBe(false)
     }
   })
 
-  test('re-committing a snapshot with same or older fetchedAt does not reset monotonic expiry anchor', () => {
-    let monoMs = 1_000
-    const perfSpy = spyOn(globalThis.performance, 'now').mockImplementation(() => monoMs)
-    try {
-      const core = createClientCore(
-        validateConfig({
-          publicKey: 'pk_sandbox_replay',
-          environment: 'sandbox',
-          session: 'backend',
-          initialCustomerInfo: makeCustomerInfo({
-            fetchedAt: '2026-12-30T18:00:00.000Z',
-            entitlements: [
-              {
-                key: 'cancelled_pro',
-                isActive: true,
-                status: 'active',
-                store: 'stripe',
-                productId: 'prod_1',
-                expiresAt: '2026-12-30T18:00:10.000Z',
-                willRenew: false,
-              },
-            ],
-          }),
-        }),
-      )
-
-      monoMs = 11_000
-      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
-
-      // Same fetchedAt replay
-      core.commitCustomerInfo(
-        makeCustomerInfo({
-          fetchedAt: '2026-12-30T18:00:00.000Z',
-          entitlements: [
-            {
-              key: 'cancelled_pro',
-              isActive: true,
-              status: 'active',
-              store: 'stripe',
-              productId: 'prod_1',
-              expiresAt: '2026-12-30T18:00:10.000Z',
-              willRenew: false,
-            },
-          ],
-        }),
-        core.getEpoch(),
-        core.nextCustomerInfoSeq(),
-      )
-      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
-
-      // Older fetchedAt replay
-      core.commitCustomerInfo(
-        makeCustomerInfo({
-          fetchedAt: '2026-12-30T17:59:55.000Z',
-          entitlements: [
-            {
-              key: 'cancelled_pro',
-              isActive: true,
-              status: 'active',
-              store: 'stripe',
-              productId: 'prod_1',
-              expiresAt: '2026-12-30T18:00:10.000Z',
-              willRenew: false,
-            },
-          ],
-        }),
-        core.getEpoch(),
-        core.nextCustomerInfoSeq(),
-      )
-      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
-    } finally {
-      perfSpy.mockRestore()
+  test('accepts promotional customer data with no expiry', async () => {
+    const info = makeCustomerInfo()
+    const promo: CustomerInfo = {
+      ...info,
+      entitlements: [{ ...info.entitlements[0], store: 'promotional', expiresAt: null }],
+      subscriptions: [{ ...info.subscriptions[0], store: 'promotional', expiresAt: null }],
     }
-  })
-
-  test('hasEntitlement() expires willRenew:false across OS sleep drift and prevents delayed older fetchedAt from resurrecting expiry', () => {
-    let monoMs = 1_000
-    let wallMs = Date.parse('2026-12-30T18:00:00.000Z')
-    const perfSpy = spyOn(globalThis.performance, 'now').mockImplementation(() => monoMs)
-    const dateSpy = spyOn(Date, 'now').mockImplementation(() => wallMs)
-    try {
-      const expiringEnt = {
-        key: 'cancelled_pro',
-        isActive: true,
-        status: 'active',
-        store: 'stripe',
-        productId: 'prod_1',
-        expiresAt: '2026-12-30T18:00:10.000Z',
-        willRenew: false,
-      }
-      const core = createClientCore(
-        validateConfig({
-          publicKey: 'pk_sandbox_sleep',
-          environment: 'sandbox',
-          session: 'backend',
-          initialCustomerInfo: makeCustomerInfo({
-            fetchedAt: '2026-12-30T18:00:00.000Z',
-            entitlements: [expiringEnt],
-          }),
-        }),
-      )
-
-      expect(core.hasEntitlement('cancelled_pro')).toBe(true)
-
-      // Advance monotonic elapsed time past expiry
-      monoMs = 13_000
-      wallMs += 12_000
-      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
-
-      // Delayed response with fetchedAt newer than initial fetchedAt (18:00:05)
-      // but older than effective time (18:00:12) must not resurrect the entitlement
-      core.commitCustomerInfo(
-        makeCustomerInfo({
-          fetchedAt: '2026-12-30T18:00:05.000Z',
-          entitlements: [expiringEnt],
-        }),
-        core.getEpoch(),
-        core.nextCustomerInfoSeq(),
-      )
-      expect(core.hasEntitlement('cancelled_pro')).toBe(false)
-
-      // OS sleep drift: monotonic freezes while wall clock advances 60s
-      const sleepCore = createClientCore(
-        validateConfig({
-          publicKey: 'pk_sandbox_sleep_drift',
-          environment: 'sandbox',
-          session: 'backend',
-          initialCustomerInfo: makeCustomerInfo({
-            fetchedAt: '2026-12-30T18:00:00.000Z',
-            entitlements: [expiringEnt],
-          }),
-        }),
-      )
-      expect(sleepCore.hasEntitlement('cancelled_pro')).toBe(true)
-      wallMs += 60_000
-      expect(sleepCore.hasEntitlement('cancelled_pro')).toBe(false)
-
-      // Backwards wall-clock jump does not revive an entitlement expired monotonically
-      const tamperCore = createClientCore(
-        validateConfig({
-          publicKey: 'pk_sandbox_backwards_wall',
-          environment: 'sandbox',
-          session: 'backend',
-          initialCustomerInfo: makeCustomerInfo({
-            fetchedAt: '2026-12-30T18:00:00.000Z',
-            entitlements: [expiringEnt],
-          }),
-        }),
-      )
-      monoMs += 11_000
-      wallMs -= 3_600_000
-      expect(tamperCore.hasEntitlement('cancelled_pro')).toBe(false)
-    } finally {
-      perfSpy.mockRestore()
-      dateSpy.mockRestore()
-    }
+    const client = createAppActor({
+      publicKey: 'pk_promo',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async () => Response.json(promo),
+    })
+    expect(await client.getCustomerInfo()).toEqual(promo)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
   })
 
   test('rejects ASCII control characters in basePath with VALIDATION_ERROR', () => {

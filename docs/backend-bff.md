@@ -1,6 +1,6 @@
 # Backend BFF Setup (`session: 'backend'`)
 
-Use `session: 'backend'` when you already operate a merchant server and session cookie. Your AppActor secret key (`sk_`) stays strictly on the server and calls `/v1/web/*`, while the browser talks only to same-origin `/api/billing/*`.
+Use `session: 'backend'` when you already operate a merchant server and session cookie. Your AppActor secret key (`sk_`) stays strictly on the server and calls `/v1/web/*`, while the browser sends billing requests to same-origin `/api/billing/*`. Email recovery uses the public billing API through the BFF.
 
 ## Prerequisites (AppActor Dashboard)
 
@@ -20,13 +20,14 @@ Every BFF endpoint must:
 - Forward `Idempotency-Key` on checkout creation (and portal creation when supplied), and normalize errors to `{ code, message, retryable, requestId, details? }`.
 - **Mask upstream `401` (invalid `sk_`) as `503`:** If AppActor rejects your server secret key with HTTP `401`, return HTTP `503` (`{ code: 'SERVER_ERROR', retryable: true, ... }`) instead of `401 AUTH_REQUIRED`, so the SDK does not clear cached user state.
 
-| Browser Endpoint | Upstream AppActor Call (`Bearer sk_...`) | Required Upstream Fields & Notes |
+| Browser Endpoint | Upstream AppActor call (`Bearer sk_...` except for recovery) | Required Upstream Fields & Notes |
 | --- | --- | --- |
 | `POST /api/billing/checkout` | `POST /v1/web/checkout/sessions` | Binds `appId`, `environment`, `offeringKey`, `packageKey`, `revision`, `successUrl`, `cancelUrl`, and verified `appUserId` (or SHA-256 `guestSessionHash` when `mode === 'guest'`, minting an `HttpOnly` guest cookie if absent). Consume `mode` locally and **do not** forward `mode` upstream (strict schema rejects unknown fields). Forward required `Idempotency-Key` (for SDK checkout) and optional `customerEmail`, `locale`, and `utm`. Returns `{ attemptId, url, status }`. |
 | `GET /api/billing/checkout/:attemptId` | `GET /v1/web/checkout/sessions/:attemptId?environment=<env>&...` | Requires query param `environment` plus **exactly one** of `appUserId` or `guestSessionHash` (and optional `appId`). Verifies `:attemptId` belongs to the current signed-in session or guest `HttpOnly` cookie (`404`/`403` otherwise). |
 | `GET /api/billing/entitlements` | `GET /v1/web/users/:id/entitlements?environment=<env>` | Signed-in session only (`401 AUTH_REQUIRED` otherwise). Requires `environment` query param (optional `appId`). |
 | `POST /api/billing/portal` | `POST /v1/web/billing-portal/sessions` | Signed-in session only (`401 AUTH_REQUIRED` for guest). Sends `appUserId`, `returnUrl`, `environment` (plus optional `appId`, `subscriptionId`, `locale`, and `Idempotency-Key`). Returns `{ url }`. |
-| `POST /api/billing/checkout/:attemptId/redemption-link` | `POST /v1/web/redemption-links` | Guest `HttpOnly` session matching `:attemptId` only; explicit user click only. Sends `appId`, `environment`, `attemptId`, `guestSessionHash`, `bounceBaseUrl`, and optional `regenerate` (`boolean`). Returns `{ redemptionUrl }`. |
+| `POST /api/billing/checkout/:attemptId/redemption-link` | `POST /v1/web/redemption-links` | Guest `HttpOnly` session matching `:attemptId` only; explicit user click only. Sends `appId`, `environment`, `attemptId`, `guestSessionHash`, `bounceBaseUrl`, and optional `regenerate` (`boolean`). Returns `{ redemptionUrl }` on the wire. The SDK exposes `{ url }`. |
+| `POST /api/billing/redemption-links/recover` | `POST /v1/billing/guest/redemption-links/recover` using `X-API-Key: pk_...` | Receives `{ email }`. The BFF supplies the environment and verified origin. Requires no guest cookie and returns `{ accepted: true }` when enabled. |
 
 ## Configure Allowed Redirect URLs
 
@@ -50,7 +51,7 @@ Under **Dashboard → App → Stripe policies → Web checkout → Allowed redir
 ## 1. Initialize Browser Client
 
 ```ts
-import { createAppActor, readUtmParams } from '@appactor/web'
+import { createAppActor, hasActiveEntitlement, readUtmParams } from '@appactor/web'
 
 const appactor = createAppActor({
   publicKey: 'pk_sandbox_...', // public catalog verification only
@@ -65,7 +66,7 @@ const appactor = createAppActor({
 
 const unsubscribe = appactor.onCustomerInfoChanged((info) => {
   // info is CustomerInfo | null
-  console.log('premium:', appactor.hasEntitlement('premium', info))
+  console.log('premium:', hasActiveEntitlement(info, 'premium'))
 })
 
 const { currentOffering } = await appactor.getOfferings()
@@ -90,6 +91,7 @@ if (pkg) {
 interface Env {
   APPACTOR_API_BASE_URL: string
   APPACTOR_SECRET_KEY: string // sk_ — server-side only
+  APPACTOR_PUBLIC_KEY: string // pk_ for guest email recovery
   APPACTOR_WEB_APP_ID: string
   APPACTOR_ENV: 'production' | 'sandbox'
   PUBLIC_APP_ORIGIN: string
@@ -369,6 +371,24 @@ export async function handleRedemptionLink(
       bounceBaseUrl: env.REDEMPTION_BOUNCE_BASE_URL,
       ...(regenerate !== undefined ? { regenerate } : {}),
     }),
+  })
+  return forwardUpstream(upstream)
+}
+
+// 6. POST /api/billing/redemption-links/recover
+export async function handleRedemptionEmail(req: Request, env: Env): Promise<Response> {
+  const csrfErr = verifyCsrf(req, env, true)
+  if (csrfErr) return csrfErr
+
+  const { email } = (await req.json()) as { email: string }
+  const upstream = await fetch(`${env.APPACTOR_API_BASE_URL}/v1/billing/guest/redemption-links/recover`, {
+    method: 'POST',
+    headers: {
+      'X-API-Key': env.APPACTOR_PUBLIC_KEY,
+      'Content-Type': 'application/json',
+      Origin: env.PUBLIC_APP_ORIGIN,
+    },
+    body: JSON.stringify({ environment: env.APPACTOR_ENV, email }),
   })
   return forwardUpstream(upstream)
 }

@@ -8,7 +8,7 @@ import {
 import { AppActorError, isAppActorError } from '../src/errors.js'
 import { createInternalAppActor } from '../src/internal/client.js'
 import { sha256Hex } from '../src/internal/signature.js'
-import type { CustomerInfo } from '../src/types.js'
+import { createAppActor, hasActiveEntitlement, type CustomerInfo } from '../src/index.js'
 
 const PK = 'pk_sandbox_auth_123'
 const API_BASE = 'https://api.sandbox.appactor.test'
@@ -439,6 +439,29 @@ describe('unsigned 401 and non-JSON 4xx/5xx smuggling defense', () => {
 })
 
 describe('catalog epoch decoupling and clearDirectSessionState', () => {
+  test('sync and async undefined tokens sign out without a billing request', async () => {
+    for (const getToken of [() => undefined, async () => undefined]) {
+      let requests = 0
+      const client = createAppActor({
+        publicKey: PK,
+        environment: 'sandbox',
+        session: 'direct',
+        initialCustomerInfo: makeCustomerInfo(),
+        getToken,
+        fetch: async () => {
+          requests++
+          throw new Error('Unexpected request')
+        },
+      })
+      const events: Array<CustomerInfo | null> = []
+      client.onCustomerInfoChanged((info) => events.push(info))
+      await expect(client.getCustomerInfo()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+      expect(client.getCustomerInfoSnapshot()).toBeNull()
+      expect(events).toEqual([null])
+      expect(requests).toBe(0)
+    }
+  })
+
   test('signed-out direct getCustomerInfo() and account switch do not abort in-flight getOfferings(), while destroy() does', async () => {
     const kp = makeEd25519KeyPair()
     const jwtA = makeJwt({ iss: 'https://issuer.test', sub: 'user_A' })
@@ -530,7 +553,7 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
       if (info === null && !listenerTriggered) {
         listenerTriggered = true
         // Trigger a new auth-scoped SDK call synchronously inside the clear listener
-        triggered = client.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' })
+        triggered = client.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' })
       }
     })
 
@@ -570,7 +593,7 @@ describe('advanceEpoch ordering and epoch-scoped token singleflight', () => {
         logoutRan = true
         // Restore user B inside listener and issue a billing call on the newly cleared session
         currentToken = jwtB
-        portalTriggered = client2.openCustomerPortal({ returnUrl: 'https://app.localhost:19418/account' })
+        portalTriggered = client2.createPortalSession({ returnUrl: 'https://app.localhost:19418/account' })
       }
     })
 
@@ -879,7 +902,7 @@ describe('guest singleflight and getToken abort/forceRefresh/401 handling', () =
 
     await client.getCustomerInfo()
     expect(seenContexts).toEqual([{ forceRefresh: false }])
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
 
     return401 = true
     abortOnRefresh = true
@@ -893,7 +916,7 @@ describe('guest singleflight and getToken abort/forceRefresh/401 handling', () =
       { forceRefresh: true },
     ])
     expect(client.getCustomerInfoSnapshot()).not.toBeNull()
-    expect(client.hasEntitlement('premium')).toBe(true)
+    expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toHaveLength(1)
 
     client.destroy()

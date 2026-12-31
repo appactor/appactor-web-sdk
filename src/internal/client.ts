@@ -20,7 +20,7 @@ import type {
   WebOfferingsResult,
   WebPackage,
 } from '../types.js'
-import { fetchWebOfferings, normalizeInitialOfferings } from './catalog.js'
+import { fetchWebOfferings } from './catalog.js'
 import {
   fetchCustomerInfo,
   requestCustomerPortal,
@@ -29,7 +29,7 @@ import {
   resumeCheckoutAttempt,
   startCheckout,
 } from './checkout.js'
-import { createClientCore, hasEntitlementValue } from './core.js'
+import { createClientCore } from './core.js'
 
 export type InternalAppActorConfig =
   | (BackendAppActorConfig & SigningKeyOverrides)
@@ -43,17 +43,13 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   const base = {
     async getOfferings(opts?: GetOfferingsOptions): Promise<WebOfferingsResult> {
       core.assertActive(opts?.signal)
-      if (opts?.forceRefresh) {
-        seededOfferings = null
-      } else if (seededOfferings !== null) {
-        const result = normalizeInitialOfferings(seededOfferings)
-        seededOfferings = null
-        return result
-      }
+      const seed = seededOfferings
+      seededOfferings = null
+      if (seed !== null && !opts?.forceRefresh) return seed
       return fetchWebOfferings(core, opts)
     },
 
-    checkout(pkg: WebPackage, opts?: CheckoutOptions): Promise<{ attemptId: string; url: string }> {
+    checkout(pkg: WebPackage, opts?: CheckoutOptions) {
       return startCheckout(core, pkg, opts)
     },
 
@@ -70,7 +66,10 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
   const createRedemptionLink = (
     attemptId: string,
     opts?: RedemptionLinkOptions,
-  ): Promise<{ redemptionUrl: string }> => requestRedemptionLink(core, attemptId, opts)
+  ) => requestRedemptionLink(core, attemptId, opts)
+
+  const requestRedemptionEmail = (email: string, opts?: RequestOptions) =>
+    requestGuestRedemptionEmail(core, email, opts)
 
   const customerMethods = {
     getCustomerInfo(opts?: RequestOptions): Promise<CustomerInfo> {
@@ -85,11 +84,7 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       return core.onCustomerInfoChanged(listener)
     },
 
-    hasEntitlement(key: string, info?: CustomerInfo | null): boolean {
-      return info === undefined ? core.hasEntitlement(key) : hasEntitlementValue(key, info)
-    },
-
-    openCustomerPortal(opts?: PortalOptions): Promise<{ url: string }> {
+    createPortalSession(opts?: PortalOptions) {
       return requestCustomerPortal(core, opts)
     },
   }
@@ -99,6 +94,7 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
       session: 'backend',
       ...base,
       createRedemptionLink,
+      requestRedemptionEmail,
       ...customerMethods,
     }
     return client
@@ -117,9 +113,7 @@ export function createClientFromConfig(normalized: NormalizedConfig): AppActorCl
     session: 'guest',
     ...base,
     createRedemptionLink,
-    requestRedemptionEmail(email: string, opts?: RequestOptions): Promise<{ accepted: true }> {
-      return requestGuestRedemptionEmail(core, email, opts)
-    },
+    requestRedemptionEmail,
   }
   return client
 }
