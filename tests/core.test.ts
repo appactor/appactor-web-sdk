@@ -486,7 +486,7 @@ describe('snapshot and listener', () => {
     expect(received).toHaveLength(2)
   })
 
-  test('clones CustomerInfo on seed, commit, snapshot, and listener delivery', () => {
+  test('isolates seed and commit inputs and shares one deeply frozen snapshot with readers and listeners', () => {
     const sharedSeed = makeCustomerInfo({ accessStatus: 'active' })
     const clientA = createAppActor({
       publicKey: 'pk_sandbox_a',
@@ -507,10 +507,10 @@ describe('snapshot and listener', () => {
     sharedSeed.entitlements.push({ ...sharedSeed.entitlements[0], key: 'mutated' })
 
     const snapA = clientA.getCustomerInfoSnapshot()!
-    Object.assign(snapA.entitlements[0], { isActive: false })
-    Object.assign(snapA.subscriptions[0], { canManage: false })
-    // @ts-expect-error snapshots expose readonly arrays
-    snapA.entitlements.push({ ...snapA.entitlements[0], key: 'extra' })
+    expect(Object.is(clientA.getCustomerInfoSnapshot(), clientA.getCustomerInfoSnapshot())).toBe(true)
+    expect(snapA).not.toBe(clientB.getCustomerInfoSnapshot())
+    expect(Object.isFrozen(snapA)).toBe(true)
+    expect(() => Object.assign(snapA.entitlements[0], { isActive: false })).toThrow(TypeError)
 
     expect(hasActiveEntitlement(clientA.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(clientA.getCustomerInfoSnapshot()!.entitlements).toHaveLength(1)
@@ -526,27 +526,23 @@ describe('snapshot and listener', () => {
       }),
     )
     const listenerSnapshots: Array<CustomerInfo | null> = []
-    core.onCustomerInfoChanged((info) => {
-      if (info) {
-        Object.assign(info.entitlements[0], { isActive: false })
-        Object.assign(info.subscriptions[0], { canManage: false })
-      }
-      listenerSnapshots.push(info)
-    })
-    core.onCustomerInfoChanged((info) => {
-      listenerSnapshots.push(info)
-    })
+    core.onCustomerInfoChanged((info) => listenerSnapshots.push(info))
+    core.onCustomerInfoChanged((info) => listenerSnapshots.push(info))
 
     const committed = makeCustomerInfo()
     expect(core.commitCustomerInfo(committed, 0, core.nextCustomerInfoSeq())).toBe(true)
     Object.assign(committed.entitlements[0], { isActive: false })
     Object.assign(committed.subscriptions[0], { canManage: false })
 
-    expect(core.getCustomerInfoSnapshot()!.entitlements[0].isActive).toBe(true)
-    expect(core.getCustomerInfoSnapshot()!.subscriptions[0].canManage).toBe(true)
+    const snapshot = core.getCustomerInfoSnapshot()!
+    for (const value of [snapshot, snapshot.entitlements, ...snapshot.entitlements, snapshot.subscriptions, ...snapshot.subscriptions]) {
+      expect(Object.isFrozen(value)).toBe(true)
+    }
+    expect(snapshot.entitlements[0].isActive).toBe(true)
+    expect(snapshot.subscriptions[0].canManage).toBe(true)
     expect(listenerSnapshots).toHaveLength(2)
-    expect(listenerSnapshots[1]?.entitlements[0].isActive).toBe(true)
-    expect(listenerSnapshots[1]?.subscriptions[0].canManage).toBe(true)
+    expect(listenerSnapshots[0]).toBe(snapshot)
+    expect(listenerSnapshots[1]).toBe(snapshot)
   })
 
   test('isolates throwing onCustomerInfoChanged listeners without rejecting getCustomerInfo()', async () => {
@@ -601,8 +597,11 @@ describe('snapshot and listener', () => {
     })
 
     const firstResult = await client.getCustomerInfo()
+    expect(Object.is(client.getCustomerInfoSnapshot(), client.getCustomerInfoSnapshot())).toBe(true)
     const secondResult = await client.getCustomerInfo()
 
+    expect(secondResult).not.toBe(firstResult)
+    expect(client.getCustomerInfoSnapshot()).toBe(secondResult)
     expect(firstResult.fetchedAt).toBe('2026-12-27T21:15:30.000Z')
     expect(secondResult.fetchedAt).toBe('2026-12-27T21:20:00.000Z')
     expect(client.getCustomerInfoSnapshot()?.fetchedAt).toBe('2026-12-27T21:20:00.000Z')

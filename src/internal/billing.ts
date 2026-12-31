@@ -13,6 +13,7 @@ import {
   MAX_PLAUSIBLE_TIMESTAMP,
   MIN_PLAUSIBLE_TIMESTAMP,
   randomHexBytes,
+  requireSubtle,
   sha256Hex,
   verifyNonceResponse,
 } from './signature.js'
@@ -207,6 +208,7 @@ type BillingAttempt =
 
 export interface BillingRuntime {
   request(options: BillingRequestOptions): Promise<BillingResponse>
+  isGuestSecretPersisted(): boolean
 }
 
 export function createBillingRuntime(core: ClientCore): BillingRuntime {
@@ -219,8 +221,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
   let inFlightTokenSlot: TokenSlot | null = null
   let inFlightForcedTokenSlot: TokenSlot | null = null
   let lastTokenIdentity: string | null = null
-  let guestSecretCache: string | null = null
-  let guestStorageKeyPromise: Promise<string> | null = null
+  let guestSession: { storageKey: string; secret: string } | null = null
   let inFlightGuestSecretPromise: Promise<string> | null = null
 
   const assertRequestActive = (signal?: AbortSignal, expectedEpoch?: number, requestId?: string | null) => {
@@ -355,38 +356,27 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
     }
   }
 
-  const resolveGuestStorageKey = (): Promise<string> => {
-    if (guestStorageKeyPromise === null) {
-      guestStorageKeyPromise = sha256Hex(core.config.publicKey).then(
-        (pkHash) => `appactor:guest:${pkHash.slice(0, 16)}:${core.config.environment}`,
-      )
-    }
-    return guestStorageKeyPromise
-  }
-
   const resolveGuestSecret = async (signal?: AbortSignal, expectedEpoch?: number): Promise<string> => {
-    if (guestSecretCache !== null) {
-      return guestSecretCache
+    if (guestSession !== null) {
+      return guestSession.secret
     }
     if (inFlightGuestSecretPromise === null) {
       const promise = (async () => {
-        const storageKey = await resolveGuestStorageKey()
-        if (guestSecretCache !== null) {
-          return guestSecretCache
-        }
+        const pkHash = await sha256Hex(core.config.publicKey)
+        const storageKey = `appactor:guest:${pkHash.slice(0, 16)}:${core.config.environment}`
         const storage = getSessionStorageSafe()
         if (storage !== null) {
           try {
             const existing = storage.getItem(storageKey)
             if (existing !== null && GUEST_SECRET_RE.test(existing)) {
-              guestSecretCache = existing
+              guestSession = { storageKey, secret: existing }
               return existing
             }
           } catch {
           }
         }
         const generated = randomHexBytes(32)
-        guestSecretCache = generated
+        guestSession = { storageKey, secret: generated }
         if (storage !== null) {
           try {
             storage.setItem(storageKey, generated)
@@ -576,8 +566,19 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
   }
 
   return {
+    isGuestSecretPersisted(): boolean {
+      // Read back at checkout completion in case the write silently failed or storage changed.
+      if (!guestSession) return false
+      try {
+        return getSessionStorageSafe()?.getItem(guestSession.storageKey) === guestSession.secret
+      } catch {
+        return false
+      }
+    },
+
     async request(options: BillingRequestOptions): Promise<BillingResponse> {
       assertRequestActive(options.signal, options.expectedEpoch)
+      requireSubtle()
       const rawBody = options.body !== undefined ? JSON.stringify(options.body) : undefined
       const reqBodyBytes =
         rawBody !== undefined ? new TextEncoder().encode(rawBody) : new Uint8Array(0)

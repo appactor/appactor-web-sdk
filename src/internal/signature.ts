@@ -34,8 +34,18 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
 }
 
-function getSubtle(): SubtleCrypto | undefined {
-  return typeof globalThis.crypto?.subtle === 'object' ? globalThis.crypto.subtle : undefined
+export function requireSubtle(): SubtleCrypto {
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle) {
+    throw new AppActorError({
+      code: 'VALIDATION_ERROR',
+      message: 'WebCrypto (crypto.subtle) is unavailable. Use HTTPS or localhost for a secure context.',
+      retryable: false,
+      requestId: null,
+      details: { reason: 'crypto_unavailable' },
+    })
+  }
+  return subtle
 }
 
 function signatureError(
@@ -103,10 +113,7 @@ export function buildEd25519Spki(rawPublicKey: Uint8Array): Uint8Array<ArrayBuff
 }
 
 export async function sha256Hex(value: Uint8Array | string): Promise<string> {
-  const subtle = getSubtle()
-  if (!subtle) {
-    throw signatureError(null, 'crypto_unavailable', 'WebCrypto SubtleCrypto is unavailable.')
-  }
+  const subtle = requireSubtle()
   const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value
   const digest = await subtle.digest('SHA-256', toArrayBuffer(bytes))
   return bytesToHex(new Uint8Array(digest))
@@ -231,8 +238,8 @@ export async function verifyEd25519Fallback(
   message: Uint8Array,
   rawPublicKey: Uint8Array,
 ): Promise<boolean> {
-  const subtle = getSubtle()
-  if (!subtle || signature.length !== ED25519_SIGNATURE_BYTES || rawPublicKey.length !== ED25519_PUBLIC_KEY_BYTES) {
+  const subtle = requireSubtle()
+  if (signature.length !== ED25519_SIGNATURE_BYTES || rawPublicKey.length !== ED25519_PUBLIC_KEY_BYTES) {
     return false
   }
   const c = getCurve()
@@ -266,10 +273,7 @@ export async function verifyEd25519(
   publicKeyBase64: string,
   rawPublicKey: Uint8Array,
 ): Promise<boolean> {
-  const subtle = getSubtle()
-  if (!subtle) {
-    throw signatureError(null, 'crypto_unavailable', 'WebCrypto SubtleCrypto is unavailable.')
-  }
+  const subtle = requireSubtle()
   if (signature.length !== ED25519_SIGNATURE_BYTES || rawPublicKey.length !== ED25519_PUBLIC_KEY_BYTES) {
     return false
   }

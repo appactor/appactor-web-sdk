@@ -255,6 +255,7 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
 
     const attempt = await client.resumeCheckout('att_claimed')
     expect(attempt.status).toBe('claimed')
+    expect(attempt.customerInfo).toBe(client.getCustomerInfoSnapshot()!)
     expect(seen).toEqual(['/api/billing/checkout/att_claimed', '/api/billing/entitlements'])
     expect(hasActiveEntitlement(client.getCustomerInfoSnapshot(), 'premium')).toBe(true)
     expect(events).toEqual([info])
@@ -264,6 +265,7 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
       publicKey: 'pk_sandbox_123',
       environment: 'sandbox',
       session: 'backend',
+      initialCustomerInfo: info,
       fetch: (async (input: RequestInfo | URL) => {
         if (String(input).endsWith('/entitlements')) {
           return jsonResponse({ message: 'Oops' }, 503)
@@ -271,7 +273,9 @@ describe('resumeCheckout() retry, customerInfo refresh, onUpdate re-entrancy & w
         return jsonResponse(makeAttempt('att_claimed_fail', 'claimed'))
       }) as typeof fetch,
     })
-    expect((await failingRefreshClient.resumeCheckout('att_claimed_fail')).status).toBe('claimed')
+    const failedRefresh = await failingRefreshClient.resumeCheckout('att_claimed_fail')
+    expect(failedRefresh.status).toBe('claimed')
+    expect(failedRefresh).not.toHaveProperty('customerInfo')
   })
 
   test('destroy() or abort inside onUpdate on terminal state returns latest cleanly', async () => {
