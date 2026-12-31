@@ -14,13 +14,13 @@ import {
   type WebOfferingsResult,
 } from '../src/index.js'
 import { createInternalAppActor } from '../src/internal/client.js'
+import { V1_PUBLIC_KEY_BASE64 } from '../src/internal/signature.js'
 import {
-  V1_PUBLIC_KEY_BASE64,
   computeEd25519KeyId,
   decodeBase64,
   sha256Hex,
   verifyEd25519Fallback,
-} from '../src/internal/signature.js'
+} from '../src/internal/crypto.js'
 
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 

@@ -7,7 +7,7 @@ import {
 } from 'node:crypto'
 import { AppActorError, isAppActorError } from '../src/errors.js'
 import { createInternalAppActor } from '../src/internal/client.js'
-import { sha256Hex } from '../src/internal/signature.js'
+import { sha256Hex } from '../src/internal/crypto.js'
 import { createAppActor, hasActiveEntitlement, type CustomerInfo } from '../src/index.js'
 
 const PK = 'pk_sandbox_auth_123'

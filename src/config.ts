@@ -1,7 +1,10 @@
 import { AppActorError } from './errors.js'
 import { parseOfferingsResult } from './internal/catalog.js'
-import { parseCustomerInfo } from './internal/checkout.js'
-import { decodeBase64 } from './internal/signature.js'
+import { decodeBase64 } from './internal/crypto.js'
+import { parseCustomerInfo } from './internal/customer.js'
+import { DEFAULT_TIMEOUT_MS } from './internal/http.js'
+import { isPlainObject } from './internal/shared.js'
+import { isLoopbackHost } from './internal/validation.js'
 import type {
   AppActorClientConfig,
   AppActorEnvironment,
@@ -12,9 +15,9 @@ import type {
   WebUtmConfig,
 } from './types.js'
 
+export { DEFAULT_TIMEOUT_MS, isLoopbackHost }
 export const DEFAULT_BASE_PATH = '/api/billing'
 export const DEFAULT_API_BASE_URL = 'https://api.appactor.com'
-export const DEFAULT_TIMEOUT_MS = 15_000
 const MIN_TIMEOUT_MS = 100
 const MAX_TIMEOUT_MS = 300_000
 
@@ -61,38 +64,6 @@ function configError(
   })
 }
 
-const IPV4_LOOPBACK_RE = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
-const IPV6_MAPPED_HEX_LOOPBACK_RE = /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/
-
-function isIpv4Loopback(value: string): boolean {
-  const match = IPV4_LOOPBACK_RE.exec(value)
-  if (!match) return false
-  return Number(match[1]) <= 255 && Number(match[2]) <= 255 && Number(match[3]) <= 255
-}
-
-export function isLoopbackHost(hostname: string): boolean {
-  const normalized = hostname.replace(/\.$/, '').toLowerCase()
-  if (
-    normalized === 'localhost' ||
-    (normalized.endsWith('.localhost') && normalized.length > '.localhost'.length) ||
-    isIpv4Loopback(normalized)
-  ) {
-    return true
-  }
-  const ipv6 =
-    normalized.startsWith('[') && normalized.endsWith(']')
-      ? normalized.slice(1, -1)
-      : normalized
-  if (ipv6 === '::1') {
-    return true
-  }
-  if (ipv6.startsWith('::ffff:')) {
-    const tail = ipv6.slice('::ffff:'.length)
-    return isIpv4Loopback(tail) || IPV6_MAPPED_HEX_LOOPBACK_RE.test(ipv6)
-  }
-  return false
-}
-
 function normalizeBasePath(raw: string | undefined): string {
   if (raw === undefined) return DEFAULT_BASE_PATH
   if (typeof raw !== 'string') {
@@ -135,7 +106,7 @@ function normalizeSigningKeys(
   raw: Readonly<Record<string, string>> | undefined,
 ): Readonly<Record<string, string>> | undefined {
   if (raw === undefined) return undefined
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     throw configError('VALIDATION_ERROR', 'signingKeys must be an object mapping 16-hex key IDs to base64 Ed25519 keys.')
   }
   const copy: Record<string, string> = {}
@@ -178,7 +149,7 @@ function normalizeTimeoutMs(raw: number | undefined): number {
 
 function normalizeUtm(raw: AppActorClientConfig['utm']): NormalizedConfig['utm'] {
   if (raw === undefined || raw === false) return false
-  if (raw !== true && (typeof raw !== 'object' || raw === null || Array.isArray(raw))) {
+  if (raw !== true && !isPlainObject(raw)) {
     throw configError('VALIDATION_ERROR', 'utm must be a boolean or a configuration object.')
   }
   const options: WebUtmConfig = raw === true ? {} : raw

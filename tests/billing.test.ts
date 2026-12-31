@@ -18,7 +18,7 @@ import {
 } from '../src/index.js'
 import { DEFAULT_TIMEOUT_MS } from '../src/config.js'
 import { createInternalAppActor } from '../src/internal/client.js'
-import { redactSecretFromError } from '../src/internal/billing.js'
+import { redactSecretFromError } from '../src/internal/shared.js'
 
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const API_BASE = 'https://api.sandbox.appactor.test'
