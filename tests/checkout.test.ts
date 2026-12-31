@@ -1352,3 +1352,222 @@ describe('canonical error passthrough', () => {
     }
   })
 })
+
+describe('backend guest claimed skip, 404 cleanup, clearPendingCheckout(), and stripeSessionStatus', () => {
+  test('skips /entitlements on claimed backend guest checkouts via storedMode or server mode, and avoids 401 snapshot wipe', async () => {
+    // 1. storedMode === 'guest' with server omitting `mode`
+    const urls1: string[] = []
+    const client1 = createAppActor({
+      publicKey: 'pk_guest_skip_1',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async (input, init) => {
+        const url = String(input)
+        urls1.push(url)
+        if (init?.method === 'POST') {
+          return jsonResponse({ attemptId: 'att_guest_stored', url: 'https://checkout.stripe.com/pay' })
+        }
+        return jsonResponse(makeAttempt('claimed', { attemptId: 'att_guest_stored', redemptionEligible: false }))
+      },
+    })
+    await client1.checkout(SAMPLE_PKG, { mode: 'guest' })
+    const res1 = await client1.resumeCheckout()
+    expect(res1.status).toBe('claimed')
+    expect(res1.customerInfo).toBeUndefined()
+    expect(urls1).toEqual(['/api/billing/checkout', '/api/billing/checkout/att_guest_stored'])
+    expect(client1.getPendingCheckoutAttemptId()).toBeNull()
+
+    // 2. storedMode undefined (explicit attemptId) with server returning mode: 'guest'
+    const urls2: string[] = []
+    const client2 = createAppActor({
+      publicKey: 'pk_guest_skip_2',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async (input) => {
+        const url = String(input)
+        urls2.push(url)
+        return jsonResponse(
+          makeAttempt('claimed', {
+            attemptId: 'att_guest_server',
+            mode: 'guest',
+            redemptionEligible: false,
+          }),
+        )
+      },
+    })
+    const res2 = await client2.resumeCheckout('att_guest_server')
+    expect(res2.status).toBe('claimed')
+    expect(res2.mode).toBe('guest')
+    expect(res2.customerInfo).toBeUndefined()
+    expect(urls2).toEqual(['/api/billing/checkout/att_guest_server'])
+
+    // 3. storedMode === 'guest' receiving 401 AUTH_REQUIRED preserves cached account CustomerInfo
+    const initial = makeCustomerInfo()
+    const client3 = createAppActor({
+      publicKey: 'pk_guest_401_keep',
+      environment: 'sandbox',
+      session: 'backend',
+      initialCustomerInfo: initial,
+      fetch: async (_, init) => {
+        if (init?.method === 'POST') {
+          return jsonResponse({ attemptId: 'att_guest_401', url: 'https://checkout.stripe.com/pay' })
+        }
+        return jsonResponse({ code: 'AUTH_REQUIRED', message: 'Guest cookie missing' }, 401)
+      },
+    })
+    await client3.checkout(SAMPLE_PKG, { mode: 'guest' })
+    await expect(client3.resumeCheckout()).rejects.toMatchObject({ code: 'AUTH_REQUIRED', status: 401 })
+    expect(client3.getCustomerInfoSnapshot()).toEqual(initial)
+    expect(client3.getPendingCheckoutAttemptId()).toBe('att_guest_401')
+  })
+
+  test('resumeCheckout() clears matching pendingCheckout on 404 NOT_FOUND but preserves it for a different explicit attemptId', async () => {
+    const client = createAppActor({
+      publicKey: 'pk_404_cleanup',
+      environment: 'sandbox',
+      session: 'backend',
+      fetch: async (input, init) => {
+        if (init?.method === 'POST') {
+          return jsonResponse({ attemptId: 'att_stored_1', url: 'https://checkout.stripe.com/pay' })
+        }
+        return jsonResponse({ code: 'NOT_FOUND', message: `Missing ${String(input)}` }, 404)
+      },
+    })
+
+    await client.checkout(SAMPLE_PKG)
+    expect(client.getPendingCheckoutAttemptId()).toBe('att_stored_1')
+
+    // Explicit foreign ID returning 404 must NOT clear stored pending ID
+    await expect(client.resumeCheckout('att_foreign_404')).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+    })
+    expect(client.getPendingCheckoutAttemptId()).toBe('att_stored_1')
+
+    // Matching stored ID returning 404 MUST clear pending ID
+    await expect(client.resumeCheckout()).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+    })
+    expect(client.getPendingCheckoutAttemptId()).toBeNull()
+  })
+
+  test('clearPendingCheckout() clears pending ID, is idempotent, and is a no-op after destroy()', async () => {
+    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+    const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+    const store = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v) },
+      removeItem: (k: string) => { store.delete(k) },
+    }
+    Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: {} })
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: {} })
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: fakeStorage })
+
+    try {
+      const config = {
+        publicKey: 'pk_clear_pending',
+        environment: 'sandbox' as const,
+        session: 'backend' as const,
+        fetch: async () => jsonResponse({ attemptId: 'att_clear_1', url: 'https://checkout.stripe.com/pay' }),
+      }
+      const clientA = createAppActor(config)
+      await clientA.checkout(SAMPLE_PKG)
+      expect(clientA.getPendingCheckoutAttemptId()).toBe('att_clear_1')
+
+      clientA.clearPendingCheckout()
+      expect(clientA.getPendingCheckoutAttemptId()).toBeNull()
+      clientA.clearPendingCheckout()
+      expect(clientA.getPendingCheckoutAttemptId()).toBeNull()
+
+      const clientB = createAppActor(config)
+      await clientB.checkout(SAMPLE_PKG)
+      expect(clientB.getPendingCheckoutAttemptId()).toBe('att_clear_1')
+
+      clientA.destroy()
+      clientA.clearPendingCheckout()
+      // Destroyed clientA must not wipe active clientB's tab storage
+      expect(clientB.getPendingCheckoutAttemptId()).toBe('att_clear_1')
+      clientB.destroy()
+    } finally {
+      if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow)
+      else delete (globalThis as { window?: unknown }).window
+      if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc)
+      else delete (globalThis as { document?: unknown }).document
+      if (prevStorage) Object.defineProperty(globalThis, 'sessionStorage', prevStorage)
+      else delete (globalThis as { sessionStorage?: unknown }).sessionStorage
+    }
+  })
+
+  test('propagates stripeSessionStatus (open | complete | expired) and mode on status results and checkout events', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const timeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+    ) => realSetTimeout(fn, ms === DEFAULT_TIMEOUT_MS ? ms : 0)) as typeof setTimeout)
+
+    try {
+      const cases = [
+        { status: 'pending_payment' as const, stripeSessionStatus: 'open' as const, mode: 'guest' as const, expectedEvent: 'checkout.pending' as const },
+        { status: 'claimable' as const, stripeSessionStatus: 'complete' as const, mode: 'guest' as const, expectedEvent: 'checkout.completed' as const },
+        { status: 'expired' as const, stripeSessionStatus: 'expired' as const, mode: 'account' as const, expectedEvent: 'checkout.expired' as const },
+      ]
+
+      for (const tc of cases) {
+        const events: CheckoutEvent[] = []
+        const client = createAppActor({
+          publicKey: `pk_sss_${tc.stripeSessionStatus}`,
+          environment: 'sandbox',
+          session: 'backend',
+          fetch: async () =>
+            jsonResponse(
+              makeAttempt(tc.status, {
+                attemptId: `att_sss_${tc.stripeSessionStatus}`,
+                mode: tc.mode,
+                stripeSessionStatus: tc.stripeSessionStatus,
+              }),
+            ),
+        })
+        client.onCheckoutEvent((ev) => events.push(ev))
+        const result = await client.resumeCheckout(`att_sss_${tc.stripeSessionStatus}`)
+        expect(result.stripeSessionStatus).toBe(tc.stripeSessionStatus)
+        expect(result.mode).toBe(tc.mode)
+        expect(events.length).toBeGreaterThanOrEqual(1)
+        const ev = events[0]
+        expect(ev.type).toBe(tc.expectedEvent)
+        if (ev.type !== 'checkout.started') {
+          expect(ev.status.stripeSessionStatus).toBe(tc.stripeSessionStatus)
+          expect(ev.status.mode).toBe(tc.mode)
+        }
+      }
+
+      // Unknown/unrecognized values (including legacy Stripe mode strings) are safely omitted
+      const unknownEvents: CheckoutEvent[] = []
+      const unknownClient = createAppActor({
+        publicKey: 'pk_sss_unknown',
+        environment: 'sandbox',
+        session: 'backend',
+        fetch: async () =>
+          jsonResponse({
+            ...makeAttempt('pending_payment'),
+            mode: 'subscription',
+            stripeSessionStatus: 'unknown',
+          }),
+      })
+      unknownClient.onCheckoutEvent((ev) => unknownEvents.push(ev))
+      const unknownResult = await unknownClient.resumeCheckout('att_01J9ZK50')
+      expect('mode' in unknownResult).toBe(false)
+      expect('stripeSessionStatus' in unknownResult).toBe(false)
+      const unknownEv = unknownEvents[0]
+      expect(unknownEv.type).toBe('checkout.pending')
+      if (unknownEv.type !== 'checkout.started') {
+        expect('mode' in unknownEv.status).toBe(false)
+        expect('stripeSessionStatus' in unknownEv.status).toBe(false)
+      }
+    } finally {
+      timeoutSpy.mockRestore()
+    }
+  })
+})
