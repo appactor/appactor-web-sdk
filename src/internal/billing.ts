@@ -7,6 +7,7 @@ import {
   normalizeErrorResponse,
 } from './error-utils.js'
 import type { ClientCore } from './core.js'
+import { getSessionStorageSafe } from './session-storage.js'
 import { combineAbortSignals, isJsonResponse, parseJsonErrorBody, raceAbort, safeParseJson } from './http.js'
 import {
   MAX_CLOCK_OFFSET_SECONDS,
@@ -171,20 +172,6 @@ async function computeTokenIdentity(token: string): Promise<string> {
   return `raw:${await sha256Hex(token)}`
 }
 
-function getSessionStorageSafe(): Storage | null {
-  if (typeof globalThis.window === 'undefined' || typeof globalThis.document === 'undefined') {
-    return null
-  }
-  try {
-    const storage = globalThis.sessionStorage
-    if (storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function') {
-      return storage
-    }
-  } catch {
-  }
-  return null
-}
-
 export interface BillingRequestOptions {
   path: string
   method: 'GET' | 'POST'
@@ -246,6 +233,7 @@ export function createBillingRuntime(core: ClientCore): BillingRuntime {
     lastTokenIdentity = null
     clearTokenSlots()
     if (!hasSession) {
+      core.pendingCheckout.clear()
       return
     }
     const newEpoch = core.advanceEpoch()
