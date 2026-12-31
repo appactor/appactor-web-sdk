@@ -4,17 +4,17 @@ Use `session: 'guest'` for no-login web purchases against `/v1/billing/guest/*`,
 
 ## Prerequisites (AppActor Dashboard)
 
-1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**.
+1. Create a **Web** app in the AppActor Dashboard and copy its publishable key (`pk_...`) from **SDK & keys**. Use the key as issued and select `environment: 'sandbox' | 'production'` separately.
 2. Connect Stripe separately for **Production** and **Sandbox** under the **Stripe** tab.
 3. Sync your Stripe products in **Catalog › Products** and attach at least one **Entitlement** to each product.
 4. Under **Dashboard → App → Stripe policies → Web checkout**, select your **Web offering**, tick **Allowed prices**, and register exact **Allowed redirect URLs** (**Allowed redirect URLs** also gates browser `Origin` checks for `/v1/billing/*` requests).
 
 ## Security & Behavior Guarantees
 
-- **Per-tab guest session:** On the first guest request, the SDK lazily generates a high-entropy secret and stores it in first-party `sessionStorage`, scoped to your publishable key and environment. If `sessionStorage` is blocked or throws, it falls back to memory for the current instance.
+- **Per-tab guest session:** On the first request that requires a guest session, the SDK lazily generates a high-entropy secret and stores it in first-party `sessionStorage`, scoped to your publishable key and environment. If `sessionStorage` is blocked or throws, it falls back to memory for the current instance.
 - **No secret in URLs:** The guest session secret is sent only in the `Authorization` header with `credentials: 'omit'` and is redacted from thrown `AppActorError` messages and `details`.
 - **Disabled personal APIs:** `getCustomerInfo`, `getCustomerInfoSnapshot`, `onCustomerInfoChanged`, and `createPortalSession` are omitted from `GuestAppActorClient` in TypeScript and are not attached at runtime (`'getCustomerInfo' in client === false`). Use `attempt.portalUrl` from `resumeCheckout()` instead.
-- **Permanent portal login URL (`portalUrl`):** When **Customer portal URL** is configured for the environment, `resumeCheckout()` returns Stripe's permanent per-environment Customer Portal login URL on `CheckoutAttempt.portalUrl` (`string | null | undefined`).
+- **Permanent portal login URL (`portalUrl`):** When **Customer portal URL** is configured for the environment, `resumeCheckout()` returns Stripe's permanent per-environment Customer Portal login URL on `CheckoutStatusResult.portalUrl` (`string | null | undefined`).
 - **Strict environment isolation:** `sandbox` never falls back to `production` (separate `environment`, storage scope, offerings, and `portalUrl`).
 - **No global cross-browser dedup claim:** Because the guest session lives in per-tab `sessionStorage`, duplicate-purchase prevention is not guaranteed across separate browsers, devices, or tabs.
 - **Disabled when identity is required:** If your project has Identity mode set to `Required`, guest checkout and recovery return `GUEST_CHECKOUT_DISABLED` — use [`direct`](./firebase-auth.md) or [`backend`](./backend-bff.md) mode instead.
@@ -48,125 +48,121 @@ Under **Dashboard → App → Stripe policies → Web checkout**, configure thes
 
 ## 2. Initialize & Start Guest Checkout
 
+Use the same client configuration on the pricing and return pages. Call `startGuestCheckout()` from a buy button. This example opts in to [automatic UTM attribution](../README.md#automatic-utm-attribution). Omit `utm` to disable it or use `canCollect` to check consent. Call `captureUtm()` after consent or route changes, `getUtm()` to read the campaign and `clearUtm()` on withdrawal.
+
 ```ts
-import { createAppActor, readUtmParams } from '@appactor/web'
+import { createAppActor, isAppActorError, type CheckoutStatusResult } from '@appactor/web'
 
 const appactor = createAppActor({
-  publicKey: 'pk_sandbox_...', // or pk_live_...
-  environment: 'sandbox',      // 'production' | 'sandbox' (never falls back)
+  publicKey: 'pk_...',
+  environment: 'sandbox',
   session: 'guest',
+  utm: true,
 })
 
-const { currentOffering } = await appactor.getOfferings()
-const pkg = currentOffering?.packages[0]
-if (pkg) {
-  const { url, storagePersisted } = await appactor.checkout(pkg, {
+export async function startGuestCheckout() {
+  const { currentOffering } = await appactor.getOfferings()
+  const pkg = currentOffering?.packages[0]
+  if (!pkg) return
+  const { attemptId, url, reused, storagePersisted } = await appactor.checkout(pkg, {
     successUrl: `${window.location.origin}/redeem`,
     cancelUrl: `${window.location.origin}/pricing?checkout=cancelled`,
-    utm: readUtmParams(),
   })
-  if (storagePersisted || window.confirm('You may need email recovery after checkout. Continue?')) {
-    window.location.assign(url)
+  if (reused) console.log('Continuing an existing checkout', attemptId)
+  if (!storagePersisted) {
+    throw new Error('Allow session storage to keep your guest session during checkout.')
   }
+  window.location.assign(url)
 }
 ```
 
-> **Storage note:** `guest` mode persists its session token in `sessionStorage`. If browser storage is blocked or cleared before activation, users can still recover their activation link via `requestRedemptionEmail()`.
+The SDK saves the pending `attemptId` for this tab. The guest-only `storagePersisted` flag describes the **guest secret**. If it is false, navigating away loses that secret. An explicit attempt ID alone cannot restore the session. Offer email recovery if enabled.
 
 ## 3. Resume Checkout & Show Portal / Redemption Action
 
+Call `handleCheckoutReturn()` on `/redeem`. Use the result of `resumeCheckout()` for the full status and portal URL. [Checkout events](../README.md#checkout-events) omit URLs. Once the status leaves `pending_payment`, the SDK clears the matching pending ID. Use the returned `attempt.attemptId` for redemption.
+
 ```ts
-import { isAppActorError, type CheckoutAttempt } from '@appactor/web'
-
-function renderAttempt(attempt: CheckoutAttempt) {
-  if (attempt.portalUrl) {
-    // Permanent per-environment Stripe Customer Portal login URL
-    console.log('Manage subscription:', attempt.portalUrl)
-  }
-
-  if (attempt.status === 'pending_payment') {
-    // Show "Payment processing" and a retry button that polls again.
-    statusText.textContent = 'Payment processing'
-    retryButton.hidden = false
-    redeemButton.hidden = true
-    retryButton.onclick = async () => {
-      const next = await appactor.resumeCheckout(attempt.attemptId)
-      renderAttempt(next)
-    }
+export async function handleCheckoutReturn(
+  statusText: HTMLElement,
+  retryButton: HTMLButtonElement,
+  redeemButton: HTMLButtonElement,
+  portalLink: HTMLAnchorElement,
+) {
+  retryButton.hidden = redeemButton.hidden = portalLink.hidden = true
+  const attemptId = appactor.getPendingCheckoutAttemptId()
+  if (!attemptId) {
+    statusText.textContent = 'No pending checkout in this tab.'
     return
   }
 
-  retryButton.hidden = true
-  if (attempt.redemptionEligible) {
-    statusText.textContent = 'Ready to activate'
-    redeemButton.hidden = false
-    // Attach createRedemptionLink() to an explicit user button click (never run on page load/GET).
-    redeemButton.onclick = async () => {
-      try {
-        const { url } = await appactor.createRedemptionLink(attempt.attemptId, {
-          bounceBaseUrl: 'https://go.example.com/redeem', // dedicated allowlisted subdomain recommended for iOS Universal Links
-        })
-        window.location.assign(url)
-      } catch (err) {
-        if (isAppActorError(err) && err.code === 'VALIDATION_ERROR' && err.details?.upstreamCode === 'CONFLICT') {
-          // An active link already exists; ask the buyer for confirmation before revoking it.
-          if (!window.confirm('An active activation link already exists. Replace it?')) return
-          const { url } = await appactor.createRedemptionLink(attempt.attemptId, {
-            bounceBaseUrl: 'https://go.example.com/redeem',
-            regenerate: true, // revokes the prior active link and issues a new one
-          })
-          window.location.assign(url)
-          return
-        }
-        throw err
-      }
-    }
-  } else {
-    redeemButton.hidden = true
-    statusText.textContent = `Checkout status: ${attempt.status}`
-  }
-}
-
-const attemptId = appactor.getPendingCheckoutAttemptId()
-if (attemptId) {
   const unsubscribe = appactor.onCheckoutEvent(event => {
     if (event.attemptId === attemptId && event.type === 'checkout.pending') {
       statusText.textContent = 'Payment processing'
     }
   })
   try {
-    renderAttempt(await appactor.resumeCheckout(attemptId))
+    renderAttempt(await appactor.resumeCheckout())
   } finally {
     unsubscribe()
+  }
+
+  function renderAttempt(attempt: CheckoutStatusResult) {
+    statusText.textContent = attempt.redemptionEligible ? 'Ready to activate' : attempt.status
+    portalLink.hidden = !attempt.portalUrl
+    if (attempt.portalUrl) portalLink.href = attempt.portalUrl
+
+    retryButton.hidden = attempt.status !== 'pending_payment'
+    retryButton.onclick = async () => {
+      renderAttempt(await appactor.resumeCheckout(attempt.attemptId))
+    }
+
+    redeemButton.hidden = !attempt.redemptionEligible
+    if (attempt.redemptionEligible) {
+      redeemButton.onclick = () => redeem(attempt.attemptId)
+    }
+  }
+}
+
+async function redeem(attemptId: string) {
+  const bounceBaseUrl = `${window.location.origin}/redeem`
+  try {
+    const { url } = await appactor.createRedemptionLink(attemptId, { bounceBaseUrl })
+    window.location.assign(url)
+  } catch (err) {
+    if (!isAppActorError(err) || err.code !== 'CONFLICT') throw err
+    if (!window.confirm('An activation link already exists. Replace it?')) return
+    const { url } = await appactor.createRedemptionLink(attemptId, {
+      bounceBaseUrl,
+      regenerate: true,
+    })
+    window.location.assign(url)
   }
 }
 ```
 
-If an active redemption link already exists for the attempt, calling `createRedemptionLink()` without `regenerate: true` fails with `VALIDATION_ERROR` where `error.details?.upstreamCode === 'CONFLICT'` (upstream HTTP `409`). Pass `{ regenerate: true }` on explicit user action to revoke the previous link and issue a new one.
+Create a link only on an explicit click. For an existing link, handle `CONFLICT` (HTTP 409) and confirm before revoking it with `regenerate: true`. For `INVALID_GUEST_SECRET`, offer email recovery if enabled. For `INVALID_API_KEY`, check the Web app key. [SDK errors](../README.md#error-handling) carry `requestId: string | null` for diagnostics.
 
 ## 4. Recover Activation Link by Email
 
-If a buyer closed their tab or switched devices before activating, let them request a fresh 60-minute activation link using their checkout email. `requestRedemptionEmail()` does not require or create a guest session and always resolves with `{ accepted: true }` when enabled (avoiding account enumeration).
+If a buyer closed their tab or switched devices before activating, let them request a fresh 60-minute activation link using their checkout email. `requestRedemptionEmail()` does not require or create a guest session. Show the same confirmation for every accepted request to avoid revealing which addresses have purchases.
 
 ```ts
-import { isAppActorError } from '@appactor/web'
-
-try {
-  const { accepted } = await appactor.requestRedemptionEmail(emailInput.value)
-  if (accepted) {
-    // Show confirmation: "If we found an eligible purchase, an activation link is on its way."
-  }
-} catch (err) {
-  if (isAppActorError(err) && err.code === 'GUEST_RECOVERY_DISABLED') {
-    // Guest activation link URL is not configured for this environment.
+export async function recoverByEmail(email: string) {
+  try {
+    const { accepted } = await appactor.requestRedemptionEmail(email)
+    if (accepted) return 'If we found an eligible purchase, an activation link is on its way.'
+  } catch (err) {
+    if (isAppActorError(err) && err.code === 'GUEST_RECOVERY_DISABLED') {
+      return 'Email recovery is unavailable.'
+    }
+    throw err
   }
 }
 ```
 
 ## 5. Cleanup
 
-```ts
-appactor.destroy()
-```
+Call `appactor.destroy()` when the page or component is torn down.
 
 See also: [README](../README.md) · [Backend BFF](./backend-bff.md) · [Firebase Auth](./firebase-auth.md) · [Supabase Auth](./supabase-auth.md) · [Clerk](./clerk.md) · [Custom OIDC](./custom-oidc.md)
