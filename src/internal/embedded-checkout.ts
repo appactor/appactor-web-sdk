@@ -16,7 +16,7 @@ type Checkout = Awaited<ReturnType<typeof initializeStripeCheckout>>
 // Stripe permits one live instance across clients. Keep non-cancellable Stripe calls in
 // order even when the caller has already stopped waiting for ready.
 let lifecycleQueue = Promise.resolve()
-let active: Checkout | undefined
+let reclaimActive: (() => Promise<void>) | undefined
 
 function enqueue<T>(operation: () => Promise<T>): Promise<T> {
   const result = lifecycleQueue.then(operation)
@@ -45,36 +45,53 @@ export function mountCheckout(
 ): EmbeddedCheckoutHandle {
   const controller = new AbortController()
   const { signal } = controller
-  const untrack = core.trackAbortController(controller)
+  const untrack = core.trackCheckoutController(controller)
   const external = opts?.signal
   const onComplete = opts?.onComplete
+  const options = { ...opts, signal }
   let checkout: Checkout | undefined
   let mounted: HTMLElement | undefined
   let secret: string | undefined
   let teardown: Promise<void> | undefined
+  let queuedTeardown: Promise<void> | undefined
   let completed = false
 
   function safeError(err: unknown) {
     return redactSecretFromError(normalizeThrownError(err), secret ?? '')
   }
 
+  async function release() {
+    try {
+      await checkout?.destroy()
+    } catch (err) {
+      throw safeError(err)
+    } finally {
+      if (reclaimActive === reclaim) reclaimActive = undefined
+      checkout = undefined
+      mounted = undefined
+      secret = undefined
+    }
+  }
+
+  function releaseOnce() {
+    return teardown ??= release()
+  }
+
   function cleanup() {
     untrack()
     external?.removeEventListener('abort', cancel)
-    teardown = enqueue(async () => {
-      try {
-        await checkout?.destroy()
-      } catch (err) {
-        throw safeError(err)
-      } finally {
-        if (checkout === active) active = undefined
-        checkout = undefined
-        mounted = undefined
-        secret = undefined
-      }
-    })
-    // Automatic cleanup (client.destroy, epoch changes, signal) has no awaiting caller.
-    teardown.catch(() => {})
+    queuedTeardown = enqueue(releaseOnce)
+    // Automatic cleanup (client.destroy, session changes, signal) has no awaiting caller.
+    queuedTeardown.catch(() => {})
+  }
+
+  function reclaim() {
+    if (!signal.aborted && mounted?.isConnected !== false) {
+      throw validationError('Destroy the active Embedded Checkout before creating another.')
+    }
+    cancel()
+    // Already inside the queue. Waiting for a queued destroy here would deadlock.
+    return releaseOnce()
   }
 
   function cancel() {
@@ -83,7 +100,7 @@ export function mountCheckout(
 
   function destroy(): Promise<void> {
     cancel()
-    return teardown!
+    return teardown ?? queuedTeardown!
   }
 
   async function attach(target: string | HTMLElement) {
@@ -111,32 +128,31 @@ export function mountCheckout(
     if (!signal.aborted) await onComplete?.()
   }
 
-  async function setup(pkg: WebPackage, options: MountCheckoutOptions) {
+  async function setup() {
     core.assertActive(signal)
     if (typeof document === 'undefined') {
       throw validationError('mountCheckout() requires a browser document.')
     }
+    if (reclaimActive) await reclaimActive()
+    core.assertActive(signal)
     const session = await startEmbeddedCheckout(core, pkg, options)
     core.assertActive(signal)
     const { result, publishableKey } = session
     secret = session.clientSecret
     const stripe = await resolveStripe(signal, options.stripe, publishableKey, options.scriptNonce)
 
-    return enqueue(async () => {
-      core.assertActive(signal)
-      if (active) throw validationError('Destroy the active Embedded Checkout before creating another.')
-      checkout = await initializeStripeCheckout(stripe, {
-        async fetchClientSecret() {
-          core.assertActive(signal)
-          return secret!
-        },
-        onComplete: () => complete(result.attemptId).catch(() => {}),
-      })
-      active = checkout
-      core.assertActive(signal)
-      if (options.container !== undefined) await attach(options.container)
-      return result
+    core.assertActive(signal)
+    checkout = await initializeStripeCheckout(stripe, {
+      async fetchClientSecret() {
+        core.assertActive(signal)
+        return secret!
+      },
+      onComplete: () => complete(result.attemptId).catch(() => {}),
     })
+    reclaimActive = reclaim
+    core.assertActive(signal)
+    if (options.container !== undefined) await attach(options.container)
+    return result
   }
 
   signal.addEventListener('abort', cleanup, { once: true })
@@ -149,7 +165,7 @@ export function mountCheckout(
     throw error
   }
 
-  const ready = raceAbort(setup(pkg, { ...opts, signal }), signal).catch(fail)
+  const ready = raceAbort(enqueue(setup), signal).catch(fail)
   // StrictMode can discard a handle without ever observing its ready promise.
   ready.catch(() => {})
 
